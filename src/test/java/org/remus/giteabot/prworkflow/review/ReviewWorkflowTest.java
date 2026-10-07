@@ -23,7 +23,9 @@ import org.remus.giteabot.repository.model.PostReviewAction;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
@@ -82,6 +84,14 @@ class ReviewWorkflowTest {
         WorkflowResult result = workflow.run(ctx(bot, payload));
 
         assertEquals(WorkflowResultStatus.SUCCESS, result.status());
+    }
+
+    @Test
+    void onlyFullReviewsSupersedeOtherReviews() {
+        assertTrue(workflow.supersedesReviews(java.util.Map.of()));
+        assertTrue(workflow.supersedesReviews(java.util.Map.of(ReviewWorkflow.HINT_REVIEW_ACTION, ReviewWorkflow.ACTION_REVIEW)));
+        assertFalse(workflow.supersedesReviews(java.util.Map.of(ReviewWorkflow.HINT_REVIEW_ACTION, ReviewWorkflow.ACTION_BOT_COMMAND)));
+        assertFalse(workflow.supersedesReviews(java.util.Map.of(ReviewWorkflow.HINT_REVIEW_ACTION, ReviewWorkflow.ACTION_PR_CLOSED)));
     }
 
     @Test

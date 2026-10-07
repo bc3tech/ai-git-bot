@@ -25,6 +25,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -159,6 +160,14 @@ class AgentReviewWorkflowTest {
         verify(service).reviewPullRequest(any(), anyBoolean(), any(),
                 eq(1L), isNull(), eq(true), any());
         verify(service).answerClarification(any(), anyString(), eq(true), any());
+    }
+
+    @Test
+    void onlyFullReviewsSupersedeOtherReviews() {
+        AgentReviewWorkflow wf = workflow();
+        assertTrue(wf.supersedesReviews(java.util.Map.of()));
+        assertFalse(wf.supersedesReviews(java.util.Map.of(
+                org.remus.giteabot.prworkflow.PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "why?")));
     }
 
     @Test

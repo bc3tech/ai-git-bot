@@ -58,5 +58,14 @@ public interface PrWorkflow extends WorkflowDescriptor {
     default boolean runsOn(WebhookEventKind trigger) {
         return true;
     }
+
+    /**
+     * Whether a run with these hints produces a full pull-request review that should supersede
+     * active runs of every other REVIEW-category workflow on the same pull request. Conversational
+     * follow-ups and clarifications return {@code false}.
+     */
+    default boolean supersedesReviews(java.util.Map<String, String> hints) {
+        return false;
+    }
 }
 
