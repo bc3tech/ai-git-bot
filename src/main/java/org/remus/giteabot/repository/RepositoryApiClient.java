@@ -11,7 +11,10 @@ import org.remus.giteabot.repository.model.PullRequestState;
 import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 import org.remus.giteabot.repository.model.RepositoryUser;
 import org.remus.giteabot.repository.model.Review;
+import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewComment;
+import org.remus.giteabot.repository.model.ReviewPublicationResult;
+import org.remus.giteabot.repository.model.ReviewSnapshot;
 import org.remus.giteabot.repository.model.WorkflowDispatchRequest;
 import org.remus.giteabot.repository.model.WorkflowRunStatus;
 import org.slf4j.LoggerFactory;
@@ -136,6 +139,31 @@ public interface RepositoryApiClient {
                     The provider refused the {} decision on PR #{} in {}/{}: {} — the review stays posted \
                     without it""", action, pullNumber, owner, repo, e.getMessage());
         }
+    }
+
+    /**
+     * Captures the exact revision and diff a generated review is based on. Providers that can
+     * bind inline comments to a commit return an inline-capable snapshot whose diff and head
+     * commit are known to belong together; the default is a summary-only snapshot.
+     *
+     * @throws IllegalStateException when a consistent snapshot cannot be acquired
+     */
+    default ReviewSnapshot getReviewSnapshot(String owner, String repo, Long pullNumber) {
+        return ReviewSnapshot.summaryOnly(getPullRequestDiff(owner, repo, pullNumber));
+    }
+
+    /**
+     * Publishes a generated review whose findings are anchored to file lines of
+     * {@code snapshot}. Implementations bind every comment to the snapshot's revision, never
+     * resend after an uncertain outcome, and report per-component delivery. Providers without
+     * revision-bound inline support return {@link ReviewPublicationResult#unsupported()} without
+     * writing anything.
+     */
+    default ReviewPublicationResult publishInlineReview(String owner, String repo, Long pullNumber,
+                                                        ReviewSnapshot snapshot, String body,
+                                                        List<ReviewAnchorComment> comments,
+                                                        PostReviewAction action) {
+        return ReviewPublicationResult.unsupported();
     }
 
     /**
