@@ -1,6 +1,7 @@
 package org.remus.giteabot.ai;
 
 import org.junit.jupiter.api.Test;
+import org.remus.giteabot.ai.model.AiMessage;
 import org.remus.giteabot.config.AiUsageProperties;
 import org.springframework.web.client.HttpClientErrorException;
 
@@ -9,7 +10,6 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AbstractAiClientTest {
-
 
     @Test
     void submitReviewPrompt_delegatesToSendReviewRequest() {
@@ -138,8 +138,5 @@ class AbstractAiClientTest {
             this.rawResponse = rawResponse;
         }
 
-        @Override
-        public void recordError(Throwable error) {
-        }
     }
 }

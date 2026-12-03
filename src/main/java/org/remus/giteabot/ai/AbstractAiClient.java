@@ -4,6 +4,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.agent.shared.AgentJackson;
+import org.remus.giteabot.ai.model.AiMessage;
 import org.remus.giteabot.config.AiUsageProperties;
 import org.springframework.web.client.HttpClientErrorException;
 
@@ -99,21 +100,6 @@ public abstract class AbstractAiClient implements AiClient {
         } catch (Exception e) {
             log.debug("Failed to serialize audit payload: {}", e.getMessage());
             return null;
-        }
-    }
-
-    /**
-     * Reports a failed provider interaction to the attached audit recorder
-     * (no-op when no recorder is attached).
-     */
-    public void reportError(Throwable error) {
-        if (auditRecorder == null) {
-            return;
-        }
-        try {
-            auditRecorder.recordError(error);
-        } catch (Exception e) {
-            log.warn("Failed to record AI error: {}", e.getMessage());
         }
     }
 

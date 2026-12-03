@@ -1,14 +1,18 @@
 package org.remus.giteabot.admin;
 
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.ai.model.AiProviderType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.remus.giteabot.gitea.GiteaApiClient;
-import org.remus.giteabot.repository.GitTransport;
-import org.remus.giteabot.repository.RepositoryType;
-import org.remus.giteabot.repository.SshEndpoint;
+import org.remus.giteabot.repository.gitea.GiteaApiClient;
+import org.remus.giteabot.repository.model.GitTransport;
+import org.remus.giteabot.repository.model.RepositoryType;
+import org.remus.giteabot.repository.model.SshEndpoint;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -51,7 +55,7 @@ class ManagedSshPersistenceTest {
     @Autowired private AiIntegrationRepository aiRepository;
     @Autowired private org.remus.giteabot.systemsettings.SystemPromptRepository promptRepository;
     @Autowired private org.remus.giteabot.systemsettings.BotToolConfigurationRepository toolsRepository;
-    @MockitoBean private GiteaClientFactory factory;
+    @MockitoBean private RepositoryPlatformFactory factory;
     @MockitoBean private SshCommandService commands;
     @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
     private EncryptionService encryption;
@@ -65,12 +69,12 @@ class ManagedSshPersistenceTest {
         input.setName("managed-proof-" + UUID.randomUUID());
         input.setUrl("https://gitea.example.com");
         input.setToken("test-token");
-        saved = service.save(input, false);
+        saved =service.save(input, false);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"name-null", "name-blank", "name-long", "provider", "url-null", "url-blank",
-            "url-long", "action", "username-long", "token-long"})
+            "url-long", "action", "token-long"})
     void invalidRotationCannotChangeStateOrRevokeWorkingKey(String invalid) {
         makeManaged();
         GitIntegration before = readCommitted();
@@ -87,8 +91,7 @@ class ManagedSshPersistenceTest {
             case "url-blank" -> input.setUrl(" ");
             case "url-long" -> input.setUrl("https://example.com/" + "u".repeat(256));
             case "action" -> input.setPostReviewAction(null);
-            case "username-long" -> input.setUsername("u".repeat(256));
-            case "token-long" -> input.setToken("t".repeat(200));
+            case "token-long" -> input.setToken("t".repeat(800));
         }
         var flash = new RedirectAttributesModelMap();
         controller.save(input, input.getToken(), false, "replacement-key", null, false, flash);
@@ -584,12 +587,11 @@ class ManagedSshPersistenceTest {
         return transaction().execute(status -> {
             AiIntegration ai = new AiIntegration();
             ai.setName("race-ai-" + UUID.randomUUID());
-            ai.setProviderType("OPENAI");
+            ai.setProviderType(AiProviderType.OPENAI);
             ai.setApiUrl("http://localhost");
             ai.setModel("test");
             Bot result = new Bot();
             result.setName("race-bot-" + UUID.randomUUID());
-            result.setUsername("race_bot");
             result.setAiIntegration(aiRepository.save(ai));
             result.setSystemPrompt(promptRepository.findAll().getFirst());
             result.setToolConfiguration(toolsRepository.findByDefaultEntryTrue().orElseThrow());

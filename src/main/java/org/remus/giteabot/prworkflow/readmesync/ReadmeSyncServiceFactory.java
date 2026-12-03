@@ -2,11 +2,12 @@ package org.remus.giteabot.prworkflow.readmesync;
 
 import lombok.RequiredArgsConstructor;
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.agent.validation.WorkspaceService;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.repository.RepositoryPlatform;
 import org.springframework.stereotype.Component;
 
 /**
@@ -19,17 +20,18 @@ import org.springframework.stereotype.Component;
 public class ReadmeSyncServiceFactory {
 
     private final AiClientFactory aiClientFactory;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final WorkspaceService workspaceService;
     private final ReadmeSyncAgent agent;
+    private final WorkflowToolSurfaceFactory surfaceFactory;
 
     public ReadmeSyncService create(Bot bot) {
         if (bot.getSystemPrompt() == null) {
             throw new IllegalStateException("Bot must have a system prompt assigned");
         }
         AiClient aiClient = aiClientFactory.getClient(bot.getAiIntegration());
-        RepositoryApiClient repoClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
-        return new ReadmeSyncService(repoClient, aiClient, bot.getSystemPrompt(),
-                workspaceService, agent);
+        RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
+        return new ReadmeSyncService(platform, aiClient, bot.getSystemPrompt(),
+                workspaceService, agent, surfaceFactory);
     }
 }

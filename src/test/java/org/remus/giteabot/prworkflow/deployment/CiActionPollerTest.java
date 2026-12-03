@@ -2,17 +2,19 @@ package org.remus.giteabot.prworkflow.deployment;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.admin.GitIntegration;
 import org.remus.giteabot.admin.GitIntegrationService;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.prworkflow.PrWorkflowRun;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.GitIntegration;
 import org.remus.giteabot.prworkflow.PrWorkflowRunRepository;
-import org.remus.giteabot.prworkflow.PrWorkflowRunStatus;
-import org.remus.giteabot.prworkflow.config.DeploymentTarget;
 import org.remus.giteabot.prworkflow.config.DeploymentTargetService;
+import org.remus.giteabot.prworkflow.config.entity.DeploymentTarget;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentStatus;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentStrategyType;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowRun;
+import org.remus.giteabot.prworkflow.model.PrWorkflowRunStatus;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.repository.RepositoryType;
-import org.remus.giteabot.repository.WorkflowRunStatus;
+import org.remus.giteabot.repository.model.RepositoryType;
+import org.remus.giteabot.repository.model.WorkflowRunStatus;
 
 import java.time.Instant;
 import java.util.List;
@@ -34,11 +36,11 @@ class CiActionPollerTest {
     private final DeploymentTargetService targetService = mock(DeploymentTargetService.class);
     private final DeploymentCallbackNotifier notifier = mock(DeploymentCallbackNotifier.class);
     private final GitIntegrationService integrationService = mock(GitIntegrationService.class);
-    private final GiteaClientFactory clientFactory = mock(GiteaClientFactory.class);
+    private final RepositoryPlatformFactory repositoryPlatformFactory = mock(RepositoryPlatformFactory.class);
     private final RepositoryApiClient apiClient = mock(RepositoryApiClient.class);
 
     private final CiActionPoller poller = new CiActionPoller(
-            runRepository, targetService, notifier, integrationService, clientFactory);
+            runRepository, targetService, notifier, integrationService, repositoryPlatformFactory);
 
     private PrWorkflowRun ciRun(long runId, String handleJson) {
         PrWorkflowRun run = new PrWorkflowRun();
@@ -66,7 +68,7 @@ class CiActionPollerTest {
         integration.setProviderType(RepositoryType.GITHUB);
         integration.setUpdatedAt(Instant.now());
         when(integrationService.findById(99L)).thenReturn(Optional.of(integration));
-        when(clientFactory.getApiClient(any())).thenReturn(apiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(apiClient);
     }
 
     @Test

@@ -1,9 +1,12 @@
 package org.remus.giteabot.util;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -34,8 +37,30 @@ public final class ProcessSupport {
     private ProcessSupport() {
     }
 
+    /**
+     * Whether {@code command} is an executable in a directory of the {@code PATH}, which the scrubbed child
+     * environment keeps. Check this before running a command: {@link #run} starts it through {@code setsid},
+     * so a missing binary is not an {@link IOException} but a failed run.
+     */
+    public static boolean isOnPath(String command) {
+        String path = System.getenv("PATH");
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        for (String directory : path.split(File.pathSeparator)) {
+            if (!directory.isBlank() && Files.isExecutable(Path.of(directory, command))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Captured result of a process whose combined output was drained asynchronously. */
-    public record CommandResult(boolean finished, int exitCode, String output) {
+    public record CommandResult(boolean finished, int exitCode, String output, boolean outputTruncated) {
+        /** Compatibility constructor for callers supplying complete output. */
+        public CommandResult(boolean finished, int exitCode, String output) {
+            this(finished, exitCode, output, false);
+        }
     }
 
     /** Replaces a child process environment with the minimal toolchain allowlist. */
@@ -84,8 +109,27 @@ public final class ProcessSupport {
      */
     public static CommandResult run(ProcessBuilder processBuilder, long timeout, TimeUnit unit,
                                     int maxOutputBytes) throws IOException, InterruptedException {
+        return run(processBuilder, timeout, unit, maxOutputBytes, null);
+    }
+
+    /**
+     * As {@link #run(ProcessBuilder, long, TimeUnit, int)}, except that {@code processCleanup} stops
+     * what the command left behind.
+     *
+     * <p>A caller needs this when its child no longer shares the JVM's own user: the default cleanup
+     * is a {@code kill(2)} on the process group, which needs permission on every member and would
+     * therefore do nothing at all to such a child — the group would survive the timeout and go on
+     * holding the output pipe. The execute-code service passes, for instance, the kill its sandbox
+     * allows: stop the whole sandbox identity by uid, which it is allowed to do through sudo.</p>
+     *
+     * @param processCleanup run when the command finished, timed out or was interrupted;
+     *        {@code null} for the default process-group kill
+     */
+    public static CommandResult run(ProcessBuilder processBuilder, long timeout, TimeUnit unit,
+                                    int maxOutputBytes, Runnable processCleanup)
+            throws IOException, InterruptedException {
         if (isLinux()) {
-            return runInNewProcessGroup(processBuilder, timeout, unit, maxOutputBytes);
+            return runInNewProcessGroup(processBuilder, timeout, unit, maxOutputBytes, processCleanup);
         }
         return waitFor(processBuilder.start(), timeout, unit, maxOutputBytes);
     }
@@ -111,6 +155,17 @@ public final class ProcessSupport {
      */
     public static CommandResult runInNewProcessGroup(ProcessBuilder processBuilder, long timeout, TimeUnit unit,
                                                        int maxOutputBytes) throws IOException, InterruptedException {
+        return runInNewProcessGroup(processBuilder, timeout, unit, maxOutputBytes, null);
+    }
+
+    /**
+     * As {@link #runInNewProcessGroup(ProcessBuilder, long, TimeUnit, int)}, with
+     * {@code processCleanup} in place of the default process-group kill. See
+     * {@link #run(ProcessBuilder, long, TimeUnit, int, Runnable)} for when that matters.
+     */
+    public static CommandResult runInNewProcessGroup(ProcessBuilder processBuilder, long timeout, TimeUnit unit,
+                                                       int maxOutputBytes, Runnable processCleanup)
+            throws IOException, InterruptedException {
         if (!isLinux()) {
             throw new IOException("Process-group isolation requires Linux");
         }
@@ -122,8 +177,10 @@ public final class ProcessSupport {
         processBuilder.command(groupedCommand);
         try {
             Process process = processBuilder.start();
-            return waitFor(process, timeout, unit, maxOutputBytes,
-                    () -> terminateProcessGroup(process.pid()), false);
+            Runnable cleanup = processCleanup != null
+                    ? processCleanup
+                    : () -> terminateProcessGroup(process.pid());
+            return waitFor(process, timeout, unit, maxOutputBytes, cleanup, false);
         } catch (IOException e) {
             processBuilder.command(originalCommand);
             throw new IOException("Process-group isolation requires the setsid utility", e);
@@ -140,17 +197,17 @@ public final class ProcessSupport {
             captureDescendants(process, descendants);
             descendantTracker = startDescendantTracker(process, descendants);
         }
-        Thread reader = startOutputReader(process, output, Math.max(0, maxOutputBytes));
+        var truncated = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread reader = startOutputReader(process, output, Math.max(0, maxOutputBytes), truncated);
         try {
             boolean finished = process.waitFor(timeout, unit);
+            processGroupCleanup.run();
             if (finished) {
                 // A successful command must not leave build daemons running outside its lifetime.
-                processGroupCleanup.run();
                 captureDescendants(process, descendants);
                 terminateDescendants(descendants);
                 terminateDescendantsForcibly(descendants);
             } else {
-                processGroupCleanup.run();
                 terminateProcessTree(process, descendants);
                 closeOutput(process);
                 process.waitFor(5, TimeUnit.SECONDS);
@@ -165,7 +222,7 @@ public final class ProcessSupport {
             }
             synchronized (output) {
                 return new CommandResult(finished, finished ? process.exitValue() : -1,
-                        decodeUtf8(output.toByteArray()));
+                        decodeUtf8(output.toByteArray()), truncated.get());
             }
         } catch (InterruptedException e) {
             processGroupCleanup.run();
@@ -292,7 +349,8 @@ public final class ProcessSupport {
         }
     }
 
-    private static Thread startOutputReader(Process process, ByteArrayOutputStream output, int maxOutputBytes) {
+    private static Thread startOutputReader(Process process, ByteArrayOutputStream output, int maxOutputBytes,
+                                           java.util.concurrent.atomic.AtomicBoolean truncated) {
         Thread reader = new Thread(() -> {
             byte[] buffer = new byte[OUTPUT_BUFFER_SIZE];
             try (InputStream input = process.getInputStream()) {
@@ -300,6 +358,7 @@ public final class ProcessSupport {
                 while ((read = input.read(buffer)) != -1) {
                     synchronized (output) {
                         int remaining = maxOutputBytes - output.size();
+                        if (read > remaining) truncated.set(true);
                         if (remaining > 0) {
                             output.write(buffer, 0, Math.min(read, remaining));
                         }

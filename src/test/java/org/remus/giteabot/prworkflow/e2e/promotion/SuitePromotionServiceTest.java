@@ -3,17 +3,21 @@ package org.remus.giteabot.prworkflow.e2e.promotion;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GitIntegration;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
-import org.remus.giteabot.prworkflow.PrWorkflowRun;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.prworkflow.PrWorkflowRunRepository;
-import org.remus.giteabot.prworkflow.e2e.PrTestCase;
-import org.remus.giteabot.prworkflow.e2e.PrTestSuite;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestCase;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestSuite;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowRun;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -43,32 +47,38 @@ class SuitePromotionServiceTest {
 
     private WorkspaceService workspaceService;
     private RepositoryApiClient repoClient;
+    private RepositoryPlatform platform;
     private SuitePromotionService service;
 
     private Path workspace;
+    private Workspace managedWorkspace;
 
     @BeforeEach
     void setUp(@TempDir Path tmp) throws IOException {
         workspace = Files.createDirectories(tmp.resolve("ws"));
         workspaceService = mock(WorkspaceService.class);
-        GiteaClientFactory giteaClientFactory = mock(GiteaClientFactory.class);
+        managedWorkspace = mock(Workspace.class);
+        when(managedWorkspace.path()).thenReturn(workspace);
+        RepositoryPlatformFactory repositoryPlatformFactory = mock(RepositoryPlatformFactory.class);
         PrWorkflowRunRepository runRepository = mock(PrWorkflowRunRepository.class);
         repoClient = mock(RepositoryApiClient.class);
+        platform = TestPlatforms.of(repoClient);
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repoClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repoClient);
+        lenient().when(repositoryPlatformFactory.getPlatform(any())).thenReturn(platform);
         when(repoClient.getDefaultBranch(anyString(), anyString())).thenReturn("main");
-        when(workspaceService.prepareWorkspace(any(RepositoryApiClient.class),
+        when(workspaceService.prepareWorkspace(any(RepositoryPlatform.class),
                 anyString(), anyString(), anyString(), any()))
-                .thenReturn(WorkspaceResult.success(workspace));
-        when(workspaceService.prepareWritablePullRequestWorkspace(any(RepositoryApiClient.class),
-                anyString(), anyString(), anyString(), any()))
-                .thenReturn(WorkspaceResult.success(workspace));
-        lenient().when(workspaceService.commitAndPush(any(), anyString(), anyString(),
-                anyString(), anyString(), anyBoolean()))
+                .thenReturn(WorkspaceResult.success(managedWorkspace));
+        when(workspaceService.preparePullRequestWorkspace(any(RepositoryPlatform.class),
+                anyString(), anyString(), anyString(), any(),
+                eq(PullRequestWorkspaceMode.PUSH_BACK)))
+                .thenReturn(WorkspaceResult.success(managedWorkspace));
+        lenient().when(managedWorkspace.commitAndPush(anyString(), anyString(), anyBoolean()))
                 .thenReturn(true);
         lenient().when(runRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
-        service = new SuitePromotionService(workspaceService, giteaClientFactory, runRepository);
+        service = new SuitePromotionService(workspaceService, repositoryPlatformFactory, runRepository);
     }
 
     @Test
@@ -104,9 +114,9 @@ class SuitePromotionServiceTest {
         // File actually written.
         assertThat(workspace.resolve("tests/e2e/pr-7/login.spec.ts")).exists();
         verify(workspaceService).prepareWorkspace(
-                repoClient, "acme", "web", "feature/login", 7L);
-        verify(workspaceService).commitAndPush(eq(workspace), eq(expectedBranch),
-                anyString(), anyString(), anyString(), eq(true));
+                platform, "acme", "web", "feature/login", 7L);
+        verify(managedWorkspace).commitAndPush(eq(expectedBranch),
+                anyString(), eq(true));
     }
 
     @Test
@@ -125,7 +135,7 @@ class SuitePromotionServiceTest {
         assertThat(workspace.resolve("tests/e2e/checkout.spec.ts")).exists();
         assertThat(run.getFollowUpPrNumber()).isEqualTo(5050L);
         verify(workspaceService).prepareWorkspace(
-                eq(repoClient), eq("acme"), eq("web"), eq("main"), isNull());
+                eq(platform), eq("acme"), eq("web"), eq("main"), isNull());
     }
 
     @Test
@@ -167,10 +177,11 @@ class SuitePromotionServiceTest {
         assertThat(out.kind()).isEqualTo(SuitePromotionService.Outcome.Kind.COMMITTED);
         assertThat(out.branch()).isEqualTo("feature/x");
         assertThat(workspace.resolve("tests/e2e/pr-3/smoke.spec.ts")).exists();
-        verify(workspaceService).prepareWritablePullRequestWorkspace(
-                repoClient, "acme", "web", "feature/x", 3L);
-        verify(workspaceService).commitAndPush(eq(workspace), eq("feature/x"),
-                anyString(), anyString(), anyString(), eq(false));
+        verify(workspaceService).preparePullRequestWorkspace(
+                platform, "acme", "web", "feature/x", 3L,
+                PullRequestWorkspaceMode.PUSH_BACK);
+        verify(managedWorkspace).commitAndPush(eq("feature/x"),
+                anyString(), eq(false));
         verify(repoClient, never()).createPullRequest(any(), any(), any(), any(), any(), any());
         // Idempotency: COMMIT_TO_PR records parent prNumber so a re-run no-ops.
         assertThat(run.getFollowUpPrNumber()).isEqualTo(3L);
@@ -204,8 +215,7 @@ class SuitePromotionServiceTest {
 
         assertThat(out.kind()).isEqualTo(SuitePromotionService.Outcome.Kind.FAILED);
         verify(workspaceService, never()).prepareWorkspace(any(), any(), any(), any(), any());
-        verify(workspaceService, never()).commitAndPush(
-                any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean());
     }
 
     @Test
@@ -262,8 +272,7 @@ class SuitePromotionServiceTest {
 
     @Test
     void pushFailure_surfacesAsOutcomeFailure_andDoesNotOpenPr() {
-        when(workspaceService.commitAndPush(any(), anyString(), anyString(),
-                anyString(), anyString(), anyBoolean())).thenReturn(false);
+        when(managedWorkspace.commitAndPush(anyString(), anyString(), anyBoolean())).thenReturn(false);
 
         PrTestSuite suite = suite(SuiteLifecycleMode.OFFER_AS_PR, 7L,
                 caseAt("login.spec.ts", "// hi"));
@@ -285,8 +294,7 @@ class SuitePromotionServiceTest {
 
         assertThat(out.kind()).isEqualTo(SuitePromotionService.Outcome.Kind.FAILED);
         assertThat(out.message()).contains("write");
-        verify(workspaceService, never()).commitAndPush(
-                any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean());
     }
 
     @Test
@@ -302,8 +310,7 @@ class SuitePromotionServiceTest {
 
         assertThat(out.kind()).isEqualTo(SuitePromotionService.Outcome.Kind.FAILED);
         assertThat(out.message()).contains("write");
-        verify(workspaceService, never()).commitAndPush(
-                any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean());
     }
 
     @Test

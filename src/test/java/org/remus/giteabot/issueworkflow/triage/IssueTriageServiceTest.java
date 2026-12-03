@@ -8,29 +8,30 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
 import org.remus.giteabot.agent.session.AgentSessionService;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.remus.giteabot.config.AgentConfigProperties;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -54,6 +55,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.issueworkflow.triage.TriageToolTurns.toolTurn;
 
 /**
  * Unit tests for {@link IssueTriageService}: the agent loop wiring (read-only
@@ -63,7 +65,6 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class IssueTriageServiceTest {
 
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final Map<String, Object> PARAMS = Map.of(
             "systemPrompt", "ROUTING PROMPT",
             "assignees", "Alice,Bob,claude-bot,issue_hemingway");
@@ -71,7 +72,7 @@ class IssueTriageServiceTest {
     @Mock
     private AiClientFactory aiClientFactory;
     @Mock
-    private GiteaClientFactory giteaClientFactory;
+    private RepositoryPlatformFactory repositoryPlatformFactory;
     @Mock
     private AgentSessionService sessionService;
     @Mock
@@ -88,6 +89,7 @@ class IssueTriageServiceTest {
     private AiClient aiClient;
     @Mock
     private RepositoryApiClient repoClient;
+    private RepositoryPlatform platform;
 
     private IssueTriageService service;
     private Bot bot;
@@ -95,18 +97,23 @@ class IssueTriageServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new IssueTriageService(aiClientFactory, giteaClientFactory, sessionService,
+        platform = TestPlatforms.of(repoClient);
+        service = new IssueTriageService(aiClientFactory, repositoryPlatformFactory, sessionService,
                 toolExecutionService, new ToolCatalog(new AgentConfigProperties()), workspaceService,
                 mcpOrchestrationService, mcpToolSelectionService, botToolSelectionService,
-                new AgentConfigProperties());
+                new AgentConfigProperties(), null);
         lenient().when(aiClientFactory.getClient(any())).thenReturn(aiClient);
-        lenient().when(giteaClientFactory.getApiClient(any())).thenReturn(repoClient);
-        lenient().when(workspaceService.prepareWorkspace(eq(repoClient), anyString(), anyString(),
+        lenient().when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repoClient);
+        lenient().when(repositoryPlatformFactory.getPlatform(any())).thenReturn(platform);
+        lenient().when(workspaceService.prepareWorkspace(eq(platform), anyString(), anyString(),
                 anyString(), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/triage-ws")));
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/triage-ws"))));
         lenient().when(repoClient.getDefaultBranch("owner", "repo")).thenReturn("main");
+        // The account the bot's integration authenticates as; triage refuses to assign it.
+        lenient().when(repoClient.getAuthenticatedUser(any()))
+                .thenReturn(new org.remus.giteabot.repository.model.RepositoryUser("7", "triage-bot", null, null));
         lenient().when(repoClient.getRepositoryTree("owner", "repo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "src/App.java")));
+                .thenReturn(List.of(new RepositoryTreeEntry("src/App.java", RepositoryTreeEntry.Type.FILE)));
         lenient().when(sessionService.toAiMessages(any())).thenReturn(List.of());
         lenient().when(mcpOrchestrationService.discoverTools(any())).thenReturn(McpToolCatalog.empty());
         lenient().when(mcpToolSelectionService.filterCatalogForPrompt(any(), any()))
@@ -118,7 +125,8 @@ class IssueTriageServiceTest {
 
         bot = new Bot();
         bot.setName("Triage Bot");
-        bot.setUsername("triage-bot");
+        GitIntegration gitIntegration = new GitIntegration();
+        bot.setGitIntegration(gitIntegration);
 
         WebhookPayload.Owner owner = new WebhookPayload.Owner();
         owner.setLogin("owner");
@@ -327,7 +335,7 @@ class IssueTriageServiceTest {
 
     @Test
     void workspacePreparationFails_postsErrorCommentAndFails() {
-        when(workspaceService.prepareWorkspace(eq(repoClient), anyString(), anyString(),
+        when(workspaceService.prepareWorkspace(eq(platform), anyString(), anyString(),
                 anyString(), any()))
                 .thenReturn(WorkspaceResult.failure("disk full"));
 
@@ -346,19 +354,5 @@ class IssueTriageServiceTest {
         service.triage(bot, empty, PARAMS);
 
         verifyNoInteractions(aiClient, repoClient);
-    }
-
-    private static ChatTurn toolTurn(String toolName, String argsJson) {
-        return new ChatTurn("", List.of(toolCall(toolName, argsJson)), StopReason.END_TURN, 0, 0);
-    }
-
-    private static ToolCall toolCall(String toolName, String argsJson) {
-        JsonNode args;
-        try {
-            args = JSON.readTree(argsJson);
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-        return new ToolCall("call-1", toolName, args, Map.of());
     }
 }

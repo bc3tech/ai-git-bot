@@ -1,29 +1,19 @@
 package org.remus.giteabot.ai.llamacpp;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
-import org.apache.hc.client5.http.impl.classic.HttpClients;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.remus.giteabot.admin.AiIntegration;
 import org.remus.giteabot.ai.AiAuditRecorder;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
+import org.remus.giteabot.ai.StubHttpServer;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
 import org.springframework.web.client.ResourceAccessException;
-import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -34,57 +24,30 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import static org.remus.giteabot.ai.StubHttpServer.drain;
 
 /**
  * Streaming merge behaviour of {@link LlamaCppClient}: it now sends
  * {@code stream:true} to {@code /v1/completions} and reassembles the SSE chunks
  * ({@code data: {json}}) into a single {@link LlamaCppCompletionResponse}. These tests
- * drive the real client against a JDK {@link HttpServer} stub that emits the
+ * drive the real client against a JDK HTTP server stub ({@link StubHttpServer}) that emits the
  * same chunk sequence a live llama.cpp server produces.
  */
 class LlamaCppClientStreamingTest {
 
-    private HttpServer server;
-
-    @BeforeEach
-    void setUp() throws IOException {
-        server = HttpServer.create(new InetSocketAddress(0), 0);
-        server.setExecutor(Executors.newCachedThreadPool());
-    }
-
-    @AfterEach
-    void tearDown() {
-        if (server != null) {
-            server.stop(0);
-        }
-    }
+    @RegisterExtension
+    final StubHttpServer server = new StubHttpServer();
 
     // -----------------------------------------------------------------
     // helpers
     // -----------------------------------------------------------------
-
-    private static RestClient timedClient(int port, long readTimeoutMillis) {
-        RequestConfig cfg = RequestConfig.custom()
-                .setConnectTimeout(2, TimeUnit.SECONDS)
-                .setConnectionRequestTimeout(2, TimeUnit.SECONDS)
-                .setResponseTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
-                .build();
-        CloseableHttpClient hc = HttpClients.custom().setDefaultRequestConfig(cfg).build();
-        return RestClient.builder()
-                .baseUrl("http://localhost:" + port)
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(hc))
-                .defaultHeader("Content-Type", "application/json")
-                .build();
-    }
 
     private LlamaCppClient client() {
         return client(5000);
     }
 
     private LlamaCppClient client(long readTimeoutMillis) {
-        return new LlamaCppClient(timedClient(server.getAddress().getPort(), readTimeoutMillis),
+        return new LlamaCppClient(server.restClient(readTimeoutMillis),
                 "qwen2.5-coder", 4096);
     }
 
@@ -102,15 +65,6 @@ class LlamaCppClientStreamingTest {
             this.invocations++;
         }
 
-        @Override
-        public void recordError(Throwable error) {
-        }
-    }
-
-    private static void drain(HttpExchange exchange) throws IOException {
-        try (InputStream in = exchange.getRequestBody()) {
-            in.readAllBytes();
-        }
     }
 
     /** Escapes a Java string for embedding as a JSON string literal value. */
@@ -142,7 +96,7 @@ class LlamaCppClientStreamingTest {
      *  {@code data: [DONE]} (both are valid llama.cpp stream framing). */
     private void emitSse(String... jsonChunks) {
         server.createContext("/v1/completions", exchange -> {
-            try {
+            try (exchange) {
                 drain(exchange);
                 exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
                 exchange.sendResponseHeaders(200, 0); // chunked
@@ -157,8 +111,6 @@ class LlamaCppClientStreamingTest {
                 os.flush();
             } catch (IOException e) {
                 // best effort
-            } finally {
-                exchange.close();
             }
         });
         server.start();
@@ -170,49 +122,7 @@ class LlamaCppClientStreamingTest {
     // -----------------------------------------------------------------
 
     @Test
-    void providerClosesConnectionsBetweenReviewAndChatRequests() throws Exception {
-        List<String> connectionHeaders = new CopyOnWriteArrayList<>();
-        List<Integer> clientPorts = new CopyOnWriteArrayList<>();
-        server.createContext("/v1/completions", exchange -> {
-            try {
-                drain(exchange);
-                connectionHeaders.add(exchange.getRequestHeaders().getFirst("Connection"));
-                clientPorts.add(exchange.getRemoteAddress().getPort());
-                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
-                exchange.getResponseHeaders().set("Keep-Alive", "timeout=5, max=100");
-                exchange.sendResponseHeaders(200, 0);
-                exchange.getResponseBody().write(
-                        ("data: {\"choices\":[{\"text\":\"OK\",\"finish_reason\":\"stop\"}]}\n\n"
-                                + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8));
-            } finally {
-                exchange.close();
-            }
-        });
-        server.start();
-
-        try (CloseableHttpClient httpClient = HttpClients.createDefault()) {
-            @SuppressWarnings("unchecked")
-            ObjectProvider<RestClient.Builder> builders = mock(ObjectProvider.class);
-            when(builders.getObject()).thenAnswer(invocation -> RestClient.builder()
-                    .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient)));
-            LlamaCppProviderMetadata provider = new LlamaCppProviderMetadata(builders);
-            AiIntegration integration = new AiIntegration();
-            integration.setApiUrl("http://localhost:" + server.getAddress().getPort());
-            integration.setModel("qwen2.5-coder");
-            integration.setMaxTokens(4096);
-            LlamaCppClient client = (LlamaCppClient) provider.createClient(
-                    provider.buildRestClient(integration, null), integration);
-
-            assertEquals("OK", client.submitReviewPrompt("Review the code.", null, "review"));
-            assertEquals("OK", client.chat(List.of(), "Write tests.", "Write focused tests.", null, 8192));
-            assertEquals(List.of("close", "close"), connectionHeaders);
-            assertEquals(2, clientPorts.size());
-            assertNotEquals(clientPorts.get(0), clientPorts.get(1));
-        }
-    }
-
-    @Test
-    void sseMerge_concatenatesGrammarJsonAndTakesCountersFromFinalChunk() throws Exception {
+    void sseMerge_concatenatesGrammarJsonAndTakesCountersFromFinalChunk() {
         // A GBNF-constrained JSON response, split across chunks exactly as
         // llama.cpp would emit it token by token, with usage and finish reason
         // metadata at the end of the stream.
@@ -481,13 +391,11 @@ class LlamaCppClientStreamingTest {
 
     private void emitRawSse(String body) {
         server.createContext("/v1/completions", exchange -> {
-            try {
+            try (exchange) {
                 drain(exchange);
                 exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
                 exchange.sendResponseHeaders(200, 0);
                 exchange.getResponseBody().write(body.getBytes(StandardCharsets.UTF_8));
-            } finally {
-                exchange.close();
             }
         });
         server.start();

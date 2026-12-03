@@ -1,5 +1,6 @@
 package org.remus.giteabot.admin;
 
+import org.remus.giteabot.admin.entity.Bot;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -42,4 +43,6 @@ public interface BotRepository extends JpaRepository<Bot, Long> {
     @Modifying
     @Query("update Bot b set b.lastErrorMessage = :message, b.lastErrorAt = :at where b.id = :id")
     int recordError(Long id, String message, Instant at);
+
+    Optional<Bot> findByName(String name);
 }

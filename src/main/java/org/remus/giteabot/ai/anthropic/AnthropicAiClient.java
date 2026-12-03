@@ -3,12 +3,12 @@ package org.remus.giteabot.ai.anthropic;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.agent.shared.AgentJackson;
 import org.remus.giteabot.ai.AbstractAiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
 import org.remus.giteabot.ai.ToolNameSanitizer;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.JsonNode;
@@ -30,7 +30,7 @@ import java.util.Set;
  * {@code tools[]} request field and {@code tool_use}/{@code tool_result}
  * content blocks. Activation is gated by the per-integration
  * {@code use_legacy_tool_calling} switch (see
- * {@link org.remus.giteabot.admin.AiIntegration}). When native tools are
+ * {@link org.remus.giteabot.admin.entity.AiIntegration}). When native tools are
  * disabled, the client behaves exactly like the pre-Step-6 implementation:
  * plain text turns and JSON-in-prompt tool requests handled by the agent
  * parsers.</p>
@@ -497,16 +497,14 @@ public class AnthropicAiClient extends AbstractAiClient {
         if (!calls.isEmpty() && reason == StopReason.END_TURN) {
             reason = StopReason.TOOL_USE;
         }
-        long inputTokens = 0L;
-        long outputTokens = 0L;
+        Long inputTokens = null;
+        Integer outputTokens = null;
         if (response.getUsage() != null) {
             AnthropicResponse.Usage usage = response.getUsage();
             // With prompt caching, input_tokens only counts the uncached
             // remainder; the total prompt size (what the context window and
             // compaction threshold care about) is the sum of all three.
-            inputTokens = usage.getInputTokens()
-                    + usage.getCacheCreationInputTokens()
-                    + usage.getCacheReadInputTokens();
+            inputTokens = usage.totalInputTokens();
             outputTokens = usage.getOutputTokens();
             log.info("Anthropic chat-with-tools: {} input tokens ({} uncached, {} cache write, "
                             + "{} cache read), {} output tokens, {} tool_use block(s)",
@@ -516,7 +514,8 @@ public class AnthropicAiClient extends AbstractAiClient {
                     usage.getCacheCreationInputTokens(), usage.getCacheReadInputTokens(),
                     request, response);
         }
-        return new ChatTurn(text.toString(), calls, reason, inputTokens, outputTokens);
+        return ChatTurn.withReportedUsage(text.toString(), calls, reason, inputTokens,
+                outputTokens == null ? null : outputTokens.longValue());
     }
 
     private StopReason mapStopReason(String stopReason) {
@@ -554,8 +553,7 @@ public class AnthropicAiClient extends AbstractAiClient {
 
         if (response.getUsage() != null) {
             AnthropicResponse.Usage usage = response.getUsage();
-            long totalInput = usage.getInputTokens() + usage.getCacheCreationInputTokens()
-                    + usage.getCacheReadInputTokens();
+            Long totalInput = usage.totalInputTokens();
             log.info("Anthropic {} response: {} input tokens ({} uncached, {} cache write, "
                             + "{} cache read), {} output tokens",
                     context,

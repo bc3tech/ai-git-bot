@@ -1,17 +1,15 @@
 package org.remus.giteabot.prworkflow.i18n;
 
-import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.agent.loop.ToolingMode;
 import org.remus.giteabot.agent.shared.SystemPromptAssembler;
 import org.remus.giteabot.agent.tools.ToolCatalog;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.ToolDescriptor;
-import org.remus.giteabot.prworkflow.e2e.agents.NarratedToolCallParser;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.prworkflow.WorkflowAgentRunner;
+import org.remus.giteabot.prworkflow.WorkflowAgentSetup;
+import org.remus.giteabot.prworkflow.WorkflowToolSurface;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -20,28 +18,24 @@ import java.util.Set;
  * missing translations and removes stale keys directly in the repository
  * checkout via the {@code i18n-write} / {@code i18n-delete} tools.
  *
- * <p>Mirrors {@code ReadmeSyncAgent} — including the "narrated tool call"
- * recovery for models that describe their tool calls as plain text instead of
- * emitting native {@code tool_use} blocks — but operates on locale files rather
- * than documentation.</p>
+ * <p>Runs on the shared {@link WorkflowAgentRunner}, including its recovery of
+ * tool calls the model narrated as text instead of emitting them.</p>
  */
-@Slf4j
 @Component
 public class I18nCoverageAgent {
 
     public static final int BASELINE_ROUNDS = 6;
     public static final int DEFAULT_MAX_TOKENS = 8_192;
 
-    private static final Set<String> ALLOWED_TOOLS = Set.of("i18n-write", "i18n-delete");
+    /** The tools this workflow's own executor handles — and only these. */
+    public static final Set<String> WORKFLOW_TOOLS = Set.of("i18n-write", "i18n-delete");
 
     private final ToolCatalog toolCatalog;
     private final I18nToolExecutor toolExecutor;
-    private final SystemPromptAssembler promptAssembler;
 
     public I18nCoverageAgent(ToolCatalog toolCatalog, I18nToolExecutor toolExecutor) {
         this.toolCatalog = toolCatalog;
         this.toolExecutor = toolExecutor;
-        this.promptAssembler = new SystemPromptAssembler();
     }
 
     /**
@@ -57,6 +51,8 @@ public class I18nCoverageAgent {
      * Runs the i18n-coverage agent.
      *
      * @param aiClient       the resolved AI client for the bot
+     * @param surface        the run's tool surface (own tools + read-only catalogue tools); a
+     *                       {@code null} surface falls back to the workflow's own tools alone
      * @param toolContext    checkout + include-patterns binding for the i18n tools
      * @param userMessage    the kickoff message (PR metadata + diff + coverage report)
      * @param systemPrompt   operator-edited prompts (may be {@code null} → built-in default)
@@ -65,6 +61,7 @@ public class I18nCoverageAgent {
      * @param maxToolRounds  operator-tunable cap on the number of explore/write rounds
      */
     public Result generate(AiClient aiClient,
+                           WorkflowToolSurface surface,
                            I18nCoverageToolContext toolContext,
                            String userMessage,
                            SystemPrompt systemPrompt,
@@ -74,54 +71,16 @@ public class I18nCoverageAgent {
         if (aiClient == null) {
             return new Result(0, "AI client unavailable", true);
         }
-        List<ToolDescriptor> descriptors = toolCatalog.nativeDescriptors(
-                ToolCatalog.Role.PR_WORKFLOW, null, ALLOWED_TOOLS);
-
-        ToolingMode mode = ToolingMode.resolve(ToolingMode.NATIVE,
-                aiClient.supportsNativeTools(), !descriptors.isEmpty());
-        String systemPromptText = promptAssembler.assemble(
+        WorkflowAgentSetup setup = WorkflowAgentSetup.of(aiClient, toolCatalog, surface, WORKFLOW_TOOLS,
                 I18nCoveragePromptLibrary.systemPrompt(systemPrompt, includePatterns, baselineLocale),
-                toolCatalog, ALLOWED_TOOLS, null, mode,
-                SystemPromptAssembler.PromptKind.E2E_AGENT);
-
+                SystemPromptAssembler.PromptKind.I18N_COVERAGE_AGENT);
         int maxRounds = Math.max(BASELINE_ROUNDS, Math.min(maxToolRounds, 30) + 2);
-        I18nCoverageAgentRunner runner = new I18nCoverageAgentRunner(
-                aiClient, toolExecutor, toolContext, descriptors,
-                systemPromptText, maxRounds, DEFAULT_MAX_TOKENS, "i18n-coverage");
+        WorkflowAgentRunner runner = setup.runner(aiClient,
+                (name, args) -> toolExecutor.execute(name, args, toolContext), surface,
+                maxRounds, DEFAULT_MAX_TOKENS, "i18n-coverage");
 
-        I18nCoverageAgentRunner.Result raw = runner.run(userMessage);
-        int applied = countApplied(raw);
-
-        // Recovery for the "narrated tool call" failure mode (see ReadmeSyncAgent).
-        if (applied == 0) {
-            int recovered = 0;
-            for (NarratedToolCallParser.Call call : NarratedToolCallParser.parse(raw.lastAssistantText())) {
-                String name = call.name() == null ? "" : call.name().toLowerCase(Locale.ROOT);
-                if (!ALLOWED_TOOLS.contains(name)) {
-                    continue;
-                }
-                String result = toolExecutor.execute(name, call.args(), toolContext);
-                if (result != null && result.startsWith("OK")) {
-                    recovered++;
-                } else {
-                    log.warn("I18nCoverageAgent: recovered narrated `{}` for path={} failed: {}",
-                            name, call.args().get("path"), result);
-                }
-            }
-            if (recovered > 0) {
-                log.warn("I18nCoverageAgent: recovered {} narrated i18n tool call(s) from assistant text "
-                        + "after native tool_use produced 0 calls", recovered);
-                applied = recovered;
-            }
-        }
-
-        boolean exhausted = raw.budgetExhausted() && applied == 0;
-        return new Result(applied, raw.lastAssistantText(), exhausted);
-    }
-
-    private static int countApplied(I18nCoverageAgentRunner.Result raw) {
-        return (int) raw.toolInvocations().stream()
-                .filter(i -> i.result() != null && i.result().startsWith("OK"))
-                .count();
+        WorkflowAgentRunner.Result raw = runner.run(userMessage);
+        int applied = runner.successesWithNarratedRecovery(raw, WORKFLOW_TOOLS);
+        return new Result(applied, raw.lastAssistantText(), raw.budgetExhausted() && applied == 0);
     }
 }

@@ -1,7 +1,7 @@
 # Using AI-Git-Bot from your Git platform
 
 This guide is for developers whose team administrator already connected
-AI-Git-Bot to Gitea, GitHub, GitLab, or Bitbucket Cloud.
+AI-Git-Bot to Gitea, GitHub, GitLab, Bitbucket Cloud, or Azure DevOps.
 
 You do not need access to the bot's admin UI. You use the bot from the
 same pull requests, merge requests, issues, and comments you already use
@@ -31,6 +31,9 @@ Use the normal reviewer controls in your Git platform:
 2. Add the bot account as a reviewer.
 3. Wait for the bot to post its review.
 4. If you push more commits and want another pass, re-request the bot's review.
+
+On Gitea, GitHub and GitLab, assigning the bot to an existing pull request
+starts a review as well.
 
 The review bot reads the PR diff and posts feedback in the PR. Depending on
 your provider and bot configuration, comments may appear inline on changed
@@ -178,7 +181,7 @@ Use the writer bot when an issue needs:
 - fewer ambiguous requirements.
 
 Writer bots are for issue-assignment workflows on providers that support them
-(Gitea, GitHub, and GitLab). Bitbucket Cloud is PR-review only.
+(Gitea, GitHub, and GitLab). Bitbucket Cloud and Azure DevOps are PR-review only.
 
 ## What the unit-test workflow posts on your PR
 

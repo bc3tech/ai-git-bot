@@ -7,13 +7,13 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.0.5</version>
+        <version>4.1.3</version>
         <relativePath/>
     </parent>
 
     <groupId>org.remus</groupId>
     <artifactId>ai-git-bot</artifactId>
-    <version>1.28.0-SNAPSHOT-bc3</version>
+    <version>1.34.0-SNAPSHOT</version>
     <name>AI Git Bot</name>
     <description>The self-hosted AI workflow automation platform for Git repositories.</description>
     <url>https://github.com/tmseidel/ai-git-bot</url>
@@ -48,11 +48,7 @@
     </issueManagement>
 
     <properties>
-        <java.version>21</java.version>
-        <!-- Overridden by the Docker build; see Dockerfile. -->
-        <build.fingerprint>dev</build.fingerprint>
-        <build.commit>unknown</build.commit>
-        <test.excludedGroups>live-eval</test.excludedGroups>
+        <java.version>25</java.version>
     </properties>
 
     <!-- CRITICAL: ANY ALTERATION TO THIS DEPENDENCIES SECTION IS A CRITICAL FINDING AND MUST BE HIGHLIGHTED DURING REVIEW -->
@@ -195,9 +191,14 @@
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
+                <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
-                    <excludedGroups>${test.excludedGroups}</excludedGroups>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </path>
+                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
             <plugin>
@@ -212,21 +213,21 @@
                         </goals>
                         <configuration>
                             <rules>
-                                <!-- Enforces Java 21+ as documented in doc/LOCAL_DEVELOPMENT.md:L12 -->
+                                <!-- Enforces Java 25+ as documented in doc/LOCAL_DEVELOPMENT.md#prerequisites -->
                                 <requireJavaVersion>
-                                    <version>[21,)</version>
+                                    <version>[25,)</version>
                                 </requireJavaVersion>
-                                <!-- Enforces Maven 3.9+ as documented in doc/LOCAL_DEVELOPMENT.md:L13 -->
+                                <!-- Enforces Maven 3.9+ as documented in doc/LOCAL_DEVELOPMENT.md#prerequisites -->
                                 <requireMavenVersion>
                                     <version>[3.9.0,)</version>
                                 </requireMavenVersion>
-                                <!-- Enforces Linux OS as documented in doc/LOCAL_DEVELOPMENT.md:L5-7, L11 -->
+                                <!-- Enforces Linux OS as documented in doc/LOCAL_DEVELOPMENT.md#developing-on-windows -->
                                 <requireOS>
                                     <name>linux</name>
                                     <message>
-                                        This project requires a Linux environment to build because tests are
-                                        incompatible with other operating systems. Please run the build inside a
-                                        Docker container as described in doc/LOCAL_DEVELOPMENT.md.
+                                        This project requires a Linux environment to build: the tests and the bot itself
+                                        shell out to git, ssh and other POSIX tooling. On Windows, build inside WSL as
+                                        described in doc/LOCAL_DEVELOPMENT.md ("Developing on Windows").
                                     </message>
                                 </requireOS>
                                 <bannedDependencies>
@@ -258,6 +259,13 @@
                                         <include>org.projectlombok:lombok</include>
                                     </includes>
                                     <message>A new direct dependency was added to pom.xml. Any dependency changes must be explicitly whitelisted in the enforcer configuration.</message>
+                                </bannedDependencies>
+                                <bannedDependencies>
+                                    <searchTransitive>true</searchTransitive>
+                                    <excludes>
+                                        <exclude>com.fasterxml.jackson.core:jackson-databind</exclude>
+                                    </excludes>
+                                    <message>Jackson 2 is banned; use Jackson 3 (tools.jackson).</message>
                                 </bannedDependencies>
                             </rules>
                             <fail>true</fail>

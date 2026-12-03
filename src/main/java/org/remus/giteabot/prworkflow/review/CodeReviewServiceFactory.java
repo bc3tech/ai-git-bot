@@ -1,7 +1,8 @@
 package org.remus.giteabot.prworkflow.review;
 
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.config.ReviewConfigProperties;
 import org.remus.giteabot.repository.RepositoryApiClient;
@@ -38,6 +39,7 @@ import java.time.Duration;
 public class CodeReviewServiceFactory {
 
     private final AiClientFactory aiClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final SessionService sessionService;
     private final ReviewConfigProperties reviewConfig;
     private final ReviewRunLeaseService leases;
@@ -92,7 +94,9 @@ public class CodeReviewServiceFactory {
         }
         AiClient aiClient = aiClientFactory.getClient(bot.getAiIntegration());
         String sessionPromptKey = "system-prompt:" + bot.getSystemPrompt().getId();
-        return new CodeReviewService(repoClient, aiClient, sessionService, bot.getUsername(),
+        // Resolved only when needed: most reviews never ask who the bot is.
+        return new CodeReviewService(repoClient, aiClient, sessionService,
+                owner -> repositoryPlatformFactory.getPlatform(bot.getGitIntegration()).getUser(owner),
                 reviewConfig, sessionPromptKey, bot.getSystemPrompt().getReviewSystemPrompt(),
                 maxDiffCharsPerChunk, maxDiffChunks, retryTruncatedChunkChars, excludedFilePatterns, doubleCheckSettings,
                 bot.getId(), leases, state, priors, grounding, threadActions, audit, skip, leaseTtl);

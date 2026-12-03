@@ -20,96 +20,17 @@ context-aware feedback and are willing to spend more time and tokens per review.
   forming an opinion.
 - Focuses on the files that matter first, so it handles large PRs without
   drowning in noise.
-- Posts one review: a concise summary plus native inline comments on the file
-  and line each finding is about. Placement, provider support, and limitations
-  are the same as for [PR Review](PR_WORKFLOWS_REVIEW.md#inline-review-comments).
+- Records its findings and an overall assessment through dedicated review tools;
+  the bot persists them and renders one review comment in a fixed layout (see
+  below). The model never writes the comment text itself.
+- Optionally updates one progress comment with the latest activity,
+  round and completed inspection tool-call counts, start time, and elapsed time.
 - Optionally submits a formal review decision (approve / request changes) — see
   below.
 
 The bot is **read-only**: this workflow never commits, pushes, creates branches,
-or changes your code. Its only outputs are the review (summary and inline
-comments) and, when you enable it, the formal review decision.
-
-Review runs share a per-PR database lease with plain PR Review. A waiting run
-acquires the lease before reading the latest snapshot; heartbeat renewal keeps
-it held throughout exploration, grounding, publication, and revision-state
-persistence. Cancellation and lease loss prevent further writes. When both
-workflows react to the same update, agentic review takes precedence.
-
-The workspace uses a detached checkout of the snapshot's head SHA, and API file
-reads use that same SHA. A failed pinned checkout stops the review; a failed
-legacy evidence read remains an explicit coverage limitation and never falls
-back to a branch's newer content. If no head SHA is available,
-exploration is limited to the supplied diff, with summary-only publication.
-
-## Legacy evidence recovery
-
-Full reviews using the legacy JSON tool protocol return one bare JSON object:
-either a context request or the completed `summary`/`findings` envelope.
-Optional formal classification lives inside that envelope, not in a second
-trailing object. Native reviews and follow-up answers retain their existing
-protocols.
-
-Evidence is tracked at the pinned revision. An equivalent request whose
-complete evidence remains in the effective request is acknowledged instead of
-being executed or appended again. Mixed file batches fetch only eligible files.
-Evicted evidence may be requested again; a fetch-cache entry is not proof that
-the model still has the source.
-
-A context turn without new or restored usable evidence gets one recovery
-opportunity. Another consecutive non-progress turn fails with
-`stalled-context`. Failed reads and identical excerpts do not count as progress.
-Recovery uses the existing overall and context-round budgets, not extra turns.
-
-Before each provider attempt, the bot budgets instructions, active task,
-pinned revision, history, evidence inventory and reserved output headroom.
-Optional oversized reads become labeled excerpts with included and omitted
-regions and narrower-read guidance. Mandatory task/instruction overflow fails
-with `mandatory-context-limit`, without sending the oversized request.
-Conservative request estimates are policy checks, not exact tokenization;
-the existing bounded prompt-too-long retry remains a last resort.
-
-Known requested evidence that remains unavailable or incomplete degrades an
-otherwise completed review: its summary discloses limited coverage and it
-cannot approve. Eviction alone does not erase previously complete acquisition.
-An unfinished response never becomes a degraded fallback review.
-
-## Failure diagnostics
-
-If the run fails before producing a complete review, the run summary records
-the failure category and known limiting counts. Categories distinguish
-`context-round-limit`, `loop-round-limit`, `stalled-context`,
-`mandatory-context-limit`, `output-token-limit`,
-`incomplete-completion`, `unknown-completion`, `empty-feedback`,
-`setup-failure`, `provider-request-failure`, `publication-failure`, and
-`unknown-execution-failure`.
-
-The detailed workflow step records available `turns`, `contextRounds`,
-`loopRounds`, `outputTokenLimit`, `outputTokens`, `mode`, normalized
-`completion`, `promptCharsEstimate`, `responseChars`, `contextChars`, and
-provider/integration correlation. `requestOccurrences` counts context
-operations; `repeatedRequestOccurrences` counts duplicates, while
-`repeatedRequestRounds` counts turns containing at least one duplicate. The step
-also records `providerCallFailed` and whether the single plain PR failure notice
-was delivered, failed, or unavailable, including a controlled reason when it
-could not be attempted. Unknown metadata is shown as unavailable.
-
-Duplicate identities include the pinned repository ref. Native calls are
-observed in execution order, and legacy requests use the same reviewed
-revision. Branch-switch requests pass through the read-only review policy and
-cannot change either the workspace revision or the diagnostic identity.
-
-Context-exploration rounds and total model turns are separate limits. A
-provider response ending with `END_TURN` does not by itself mean the review
-finished: the agent may still request context. Repeated requests are an
-observation to help investigate a run, not proof of cause. A failure notice
-does not contain partial findings or make a formal review decision. Successful
-reviews do not receive a failure notice, and no-diff runs remain skipped.
-
-Added diagnostics contain bounded metadata only; they do not include prompts,
-model output, source contents, or tool arguments.
-Recovery also distinguishes executed and suppressed context operations using
-safe counts; evidence identities remain private to the run.
+or changes your code. Its outputs are the review comment and, when enabled, the
+progress comment and formal review decision.
 
 ## Settings
 
@@ -119,27 +40,70 @@ PR Review**.
 | Setting | Type | Default | What it controls |
 |---|---|---|---|
 | `maxToolRounds` | integer | `12` | How much exploring the bot may do (1–30). Higher means deeper analysis at higher cost. |
-| `enableFormalReviewDecision` | boolean | `false` | Let the bot approve or request changes, not just comment. |
-| `formalReviewDecisionPrompt` | text | *(built-in default)* | Criteria the model uses to classify findings by severity. Only used when the decision is enabled. |
+| `enableProgressComments` | boolean | `false` | Create and update one progress comment per review or clarification. Supported by GitHub, Gitea, GitLab, and Bitbucket Cloud. The *Latest activity* line names what each finished round did — files inspected, findings recorded, assessment set, review completed — and the counter covers every tool call, not just inspection. Updates are at least 15 seconds apart, except the first round that records tool calls and the final state, which are written immediately. |
+| `enableFormalReviewDecision` | boolean | `false` | Let the bot approve or request changes, not just comment. The decision is computed from the stored findings and the thresholds below — it is never asked of the model. |
 | `blockerThreshold` | integer | *(empty)* | Maximum allowed `BLOCKER` findings for a formal `APPROVE`. Empty means ignored. |
 | `mediumThreshold` | integer | *(empty)* | Maximum allowed `MEDIUM` findings for a formal `APPROVE`. Empty means ignored. |
 | `lowThreshold` | integer | *(empty)* | Maximum allowed `LOW` findings for a formal `APPROVE`. Empty means ignored. |
-| `doubleCheckEnabled` | boolean | `true` | Select new findings for independent AI verification. |
-| `doubleCheckMinSeverity` | enum | `LOW` | Check new findings at or above `LOW`, `MEDIUM`, `HIGH`, or `BLOCKER`. |
-| `doubleCheckAiIntegrationId` | integer | `0` | Optional second AI integration ID; blank or `0` uses the review integration. |
+| `feedbackEnabled` | boolean | `false` | Accept `@bot feedback …` commands on this bot's reviews, and keep the evidence a review was produced from (task, diff, prompt, revisions) so that feedback can later be analysed against what the bot actually saw. With this off, feedback commands are consumed silently when they name a target and left to their ordinary routing otherwise, and no snapshot is kept; reviews are created identically. Snapshot size and retention are instance-wide settings ([Deployment](DEPLOYMENT.md#agentic-review-feedback-and-lessons-optional)). |
+| `learningMode` | enum | `OFF` | `OFF` or `CURATED`. With `CURATED`, learning maintainers write lessons from feedback and activate them through `@bot learning …` comments, and active lessons that apply to the change are added to each review's opening message; see [Lessons](WORKFLOW_LESSONS.md). Stored lessons are kept when the mode is switched off. |
+| `learningMaintainers` | text | *(empty)* | Git accounts allowed to manage lessons, one per line. Empty means nobody; permission to give feedback does not include it. |
 
-Each finding needs a verbatim code quote or review-wide citations. The bot
-verifies this evidence against the pinned revision before the AI double-check,
-then drops unsupported findings and suppresses unchanged duplicates. Disputed or
-context-changed prior findings are checked regardless of enablement or severity.
-An unknown integration ID falls back to the review integration with an audit warning.
+Progress comments show timestamps in UTC without fractional seconds. Review
+decisions and findings remain in the separate final review.
+
+The same setting applies to agentic clarification requests. Each request has
+its own progress comment and publishes the final answer separately.
+Progress comments are optional: creation or update failures are logged and do
+not change the review or clarification outcome. If creation fails, that run
+continues without progress. Activity write attempts are at least 15 seconds
+apart, even after a failed update; terminal updates are attempted once immediately.
+
+### The review comment
+
+Every completed agentic review is rendered from the stored review, so the layout
+is identical for every provider: a heading with the review reference (`O1234`),
+a verdict line with the severity totals, the overall assessment (`O1234-A`),
+one section per finding (`O1234-F1`, …) with title, source locations, evidence,
+impact and recommendation, and a "Coverage and limitations" section when the
+model recorded what it inspected or could not verify. Headings
+start at `#` so the comment keeps a usable outline on every provider.
+A finding's reference is stable: correcting, withdrawing or re-sorting findings
+never renumbers it. An inconclusive review says so prominently, and a review
+without findings renders an explicit zero-findings section.
+
+The comment ends with a configurable footer (Markdown), by default
+`*Agentic review by [AI Git Bot](https://gitbot.eu)*`. Set
+`REVIEW_COMMENT_FOOTER` (property `review.comment.footer`) to your own text, or
+to an empty value to publish reviews without a footer.
+
+The answer to a follow-up carries its own footer, by default
+`*Agentic review follow-up by [AI Git Bot](https://gitbot.eu)*`, configured with
+`REVIEW_COMMENT_CLARIFICATION_FOOTER` (property
+`review.comment.clarification-footer`). It is separate because a follow-up is a
+read-only answer rather than a review.
+
+The model submits findings individually and sets the assessment once; the
+comment is built from those records, not from a prose reply. A reply written as
+text is not published.
+
+## Asking about a finding
+
+A follow-up (`@bot clarify …`, or a plain mention) answers questions about a
+review that was already published. It starts without the earlier conversation,
+so when you cite a reference such as `O1234-F1` the bot looks it up instead of
+guessing: it reads the stored reviews of this pull request — list them, read one
+target (`O1234`, `O1234-F1`, `O1234-A`), or search their findings by text. The
+lookup only ever sees this bot's reviews on this pull request; references from
+anywhere else do not resolve.
 
 ### Formal review decision
 
-When `enableFormalReviewDecision` is on, the model classifies each finding as
-`BLOCKER`, `MEDIUM`, or `LOW`. After grounding, the application counts only
-surviving findings and compares those counts to the configured thresholds.
-Trailing model-provided aggregate counts cannot drive the decision:
+When `enableFormalReviewDecision` is on, the decision is a pure function of the
+stored review: every finding carries a severity (`BLOCKER`, `MEDIUM`, `LOW`), the
+application counts the persisted active findings, and compares each count to the
+configured thresholds. There is no decision prompt and nothing to parse out of
+the model's text:
 
 - If **all configured thresholds** are satisfied, the bot submits `APPROVE`.
 - If **any configured threshold** is exceeded, the bot submits `REQUEST_CHANGES`.
@@ -148,32 +112,31 @@ Trailing model-provided aggregate counts cannot drive the decision:
 - An unset threshold is ignored entirely, so you can enforce only the severities
   that matter to you (for example, only `BLOCKER`).
 
-The decision is submitted together with the inline review, so the approval or
-change request and its comments arrive as one review where the provider allows
-it. A degraded review never approves: held findings, unavailable double-checks,
-unpinned evidence, or unparseable output leave the decision at `NONE` unless
-surviving findings independently require changes. Unparseable output produces
-only a short failure summary, never the model's unverified review text.
-
-Previous findings and human replies are supplied as labeled history, not current
-code. Grounded re-reviews may reply to disputes or withdraw obsolete findings,
-using linked PR comments where native thread operations are unavailable. Failed
-thread actions leave the revision degraded for retry. An explicit request skips
-only a pinned, unchanged, non-degraded revision with no new non-bot comments.
-The bot replies with the reviewed SHA and clears its eyes acknowledgement.
-
-`review-state.lease-ttl` defaults to `10m`; `review-state.lease-wait-max` defaults
-to `30m`. Waiting occurs in the async workflow worker. A timeout posts a failure
-comment and clears the acknowledgement. The double-check shares the application's
-`review.chunking.max-diff-chars-per-chunk` and `review.chunking.max-diff-chunks`
-budgets.
+The model cannot state an approval decision of its own. The meaning of each
+severity level (must be fixed before merging / should be addressed / optional)
+lives in the `review-upsert-finding` tool schema, so it is part of the tool
+contract rather than a free-text prompt; which kinds of problems belong in which
+level, and which are worth reporting at all, is up to the review prompt. If the formal
+submission is rejected by the Git provider, the bot falls back to posting the
+same review as a plain comment, so the findings are never lost.
 
 ## The review prompt
 
 The bot's role description is the operator-editable **Review-Agent
 System-Prompt** under **System settings → System prompts**. Edit it to steer the
-review; the mechanics of *how* the bot explores are handled by the software and
-are not part of this prompt, so editing it can't break anything.
+review; the mechanics of *how* the bot explores and records the review are
+handled by the software and are not part of this prompt, so editing it can't
+break anything.
+
+The role description decides the content and size of the review: how long the
+assessment is, how detailed a finding is, whether code is quoted or suggested,
+which problems are worth reporting and how they are classified, and whether the
+coverage section is filled. The built-in protocol only says what each field is
+for and defers to the role description; where the role description says
+nothing, the bot keeps the review concise. The seeded role description spells
+out a detailed review (a multi-paragraph assessment for substantial changes,
+code quotes and code suggestions, severity examples and a coverage statement) —
+shorten those lines to get shorter reviews.
 
 ## Enabling it
 
@@ -181,13 +144,16 @@ are not part of this prompt, so editing it can't break anything.
    relevant configuration.
 2. Tick **Agentic PR Review** and adjust its settings if you like.
 3. To let the bot approve / request changes, tick **Enable formal review
-   decision**, optionally customise the decision prompt, and set at least one
-   severity threshold (for example, **Blocker must be less or equal = 0**).
+   decision** and set at least one severity threshold (for example, **Blocker
+   must be less or equal = 0**). The decision is computed from the reported
+   findings, so no prompt is involved.
 
 It only runs for bots that have it explicitly enabled — it never replaces or
 duplicates the default **PR Review** workflow.
 
 ## See also
 
+- [Feedback on agentic reviews](WORKFLOW_FEEDBACK.md) — how reviewers judge findings, and what the bot stores
+- [Lessons for agentic reviews](WORKFLOW_LESSONS.md) — how maintainers turn corrections into versioned guidance, and which lessons a review receives
 - [PR Workflows overview](PR_WORKFLOWS.md)
 - [PR Review](PR_WORKFLOWS_REVIEW.md) — the simpler, always-on review.

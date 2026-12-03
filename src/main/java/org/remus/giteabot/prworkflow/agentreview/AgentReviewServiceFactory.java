@@ -3,30 +3,27 @@ package org.remus.giteabot.prworkflow.agentreview;
 import lombok.extern.slf4j.Slf4j;
 
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.agent.codeexecution.PythonExecutionService;
 import org.remus.giteabot.agent.session.AgentSessionService;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
 import org.remus.giteabot.agent.validation.WorkspaceService;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.audit.PrAuditEventService;
 import org.remus.giteabot.config.AgentConfigProperties;
-import org.remus.giteabot.config.ReviewChunkingProperties;
+import org.remus.giteabot.config.ReviewCommentProperties;
 import org.remus.giteabot.eventhook.EventHookPublisher;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.learning.context.LearningContextProvider;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
-import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.review.ReviewSkipService;
-import org.remus.giteabot.review.ReviewFence;
-import org.remus.giteabot.review.grounding.DoubleCheckService.Budget;
-import org.remus.giteabot.review.grounding.DoubleCheckSettings;
-import org.remus.giteabot.review.grounding.FindingGroundingService;
-import org.remus.giteabot.review.grounding.PriorFindingsService;
-import org.remus.giteabot.review.grounding.ThreadActionExecutor;
-import org.remus.giteabot.review.state.ReviewRunLeaseService;
-import org.remus.giteabot.review.state.ReviewStateService;
+import org.remus.giteabot.prworkflow.agentreview.model.AgentReviewContext;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.review.structured.ReviewLookupToolExecutor;
+import org.remus.giteabot.review.structured.ReviewSnapshotService;
+import org.remus.giteabot.review.structured.ReviewSubmissionToolExecutor;
+import org.remus.giteabot.review.structured.StructuredReviewService;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
 import org.springframework.beans.factory.annotation.Value;
@@ -39,7 +36,8 @@ import java.time.Duration;
 public class AgentReviewServiceFactory {
 
     private final AiClientFactory aiClientFactory;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
+    private final PythonExecutionService pythonExecution;
     private final McpToolSelectionService mcpToolSelectionService;
     private final McpOrchestrationService mcpOrchestrationService;
     private final BotToolSelectionService botToolSelectionService;
@@ -49,6 +47,14 @@ public class AgentReviewServiceFactory {
     private final WorkspaceService workspaceService;
     private final AgentConfigProperties agentConfig;
     private final EventHookPublisher eventHookPublisher;
+    private final StructuredReviewService structuredReviewService;
+    private final ReviewSubmissionToolExecutor submissionToolExecutor;
+    private final ReviewPublisher reviewPublisher;
+    private final ReviewSnapshotService reviewSnapshotService;
+    private final ReviewLookupToolExecutor reviewLookup;
+    private final ReviewCommentProperties commentProperties;
+    private final LearningContextProvider learningContextProvider;
+    private final AgentReviewLearningSettingsResolver learningSettingsResolver;
 
     private final ReviewRunLeaseService leases;
     private final ReviewStateService state;
@@ -103,7 +109,7 @@ public class AgentReviewServiceFactory {
             throw new IllegalStateException("Bot must have a system prompt assigned");
         }
         AiClient aiClient = aiClientFactory.getClient(bot.getAiIntegration());
-        RepositoryApiClient repoClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
+        RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
         McpToolCatalog mcpToolCatalog = mcpToolSelectionService.filterCatalogForPrompt(
                 bot.getMcpConfiguration(),
                 mcpOrchestrationService.discoverTools(bot.getMcpConfiguration()));
@@ -111,10 +117,9 @@ public class AgentReviewServiceFactory {
         int contextWindowTokens = bot.getAiIntegration() != null
                 ? bot.getAiIntegration().getContextWindowTokens() : 200_000;
         AgentReviewContext context = new AgentReviewContext(
-                repoClient,
+                platform,
                 aiClient,
                 bot.getSystemPrompt().getReviewAgentSystemPrompt(),
-                bot.getUsername(),
                 bot.getMcpConfiguration(),
                 mcpToolCatalog,
                 botToolSelectionService.allowedBuiltinTools(bot.getToolConfiguration()),
@@ -122,41 +127,11 @@ public class AgentReviewServiceFactory {
 
         return new AgentReviewService(context, agentSessionService, toolExecutionService,
                 toolCatalog, workspaceService, agentConfig, mcpOrchestrationService,
-                bot, eventHookPublisher, leases, state, priors, grounding, threadActions, skipService, audits,
-                leaseTtl, settings, doubleCheckBudget);
-    }
-
-    public AgentReviewService.DetailedResult reportSetupFailure(
-            Bot bot, WebhookPayload payload, Long runId, boolean clarification) {
-        return reportSetupFailure(bot, payload, runId, clarification, ReviewFence.NONE);
-    }
-
-    public AgentReviewService.DetailedResult reportSetupFailure(
-            Bot bot, WebhookPayload payload, Long runId, boolean clarification, ReviewFence fence) {
-        String owner = AgentReviewService.owner(payload);
-        String repo = AgentReviewService.repo(payload);
-        Long prNumber = AgentReviewService.pullRequestNumber(payload);
-        var integration = bot == null ? null : bot.getAiIntegration();
-        ReviewDiagnostics.Snapshot failure = new ReviewDiagnostics.Collector(
-                null, null, null, runId, owner, repo, prNumber,
-                integration == null ? null : integration.getProviderType(),
-                integration == null ? null : integration.getId())
-                .snapshot(ReviewDiagnostics.Category.SETUP_FAILURE);
-
-        RepositoryApiClient repositoryClient = null;
-        try {
-            if (bot != null && bot.getGitIntegration() != null) {
-                repositoryClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
-            }
-        } catch (RuntimeException e) {
-            log.warn("Could not resolve repository client for agentic-review setup failure");
-        }
-        ReviewFailureReporter.Delivery delivery = new ReviewFailureReporter().report(
-                repositoryClient, owner, repo, prNumber, failure, clarification, fence);
-        log.error("Agentic review setup failure: {}; noticeStatus={}; noticeReason={}",
-                failure.details(), delivery.status(),
-                delivery.reason() == null ? "unavailable" : delivery.reason());
-        return new AgentReviewService.DetailedResult(
-                AgentReviewService.ReviewResult.FAILED, failure, delivery.status(), delivery.reason());
+                bot, eventHookPublisher, pythonExecution, structuredReviewService,
+                submissionToolExecutor, reviewSnapshotService, reviewLookup, commentProperties,
+                reviewPublisher,
+                // Rechecked during a run: switching learning off stops a run that uses lessons.
+                new AgentReviewLessons(learningContextProvider,
+                        () -> learningSettingsResolver.resolve(bot)));
     }
 }

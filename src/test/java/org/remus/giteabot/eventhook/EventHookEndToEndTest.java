@@ -5,7 +5,11 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.remus.giteabot.admin.Bot;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.eventhook.entity.EventHookDelivery;
+import org.remus.giteabot.eventhook.entity.EventHookEndpoint;
+import org.remus.giteabot.eventhook.model.DeliveryStatus;
+import org.remus.giteabot.eventhook.model.EventHookEventType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
@@ -67,6 +71,7 @@ class EventHookEndToEndTest {
 
     @BeforeEach
     void startReceiver() throws IOException {
+        clearTables();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/hook", exchange -> {
             byte[] body = exchange.getRequestBody().readAllBytes();
@@ -85,6 +90,10 @@ class EventHookEndToEndTest {
     @AfterEach
     void cleanUp() {
         server.stop(0);
+        clearTables();
+    }
+
+    private void clearTables() {
         deliveryRepository.deleteAll();
         endpointRepository.deleteAll();
     }

@@ -1,6 +1,7 @@
 package org.remus.giteabot.prworkflow.agentreview;
 
 import org.remus.giteabot.prworkflow.WorkflowParamName;
+import org.remus.giteabot.prworkflow.agentreview.model.AgentReviewLearningMode;
 
 /**
  * Compile-time-safe parameter keys for {@link AgentReviewWorkflow}.
@@ -10,11 +11,14 @@ public enum AgentReviewParam implements WorkflowParamName {
     /** Upper bound on the number of explore/answer rounds the agent may take. */
     MAX_TOOL_ROUNDS("maxToolRounds"),
 
-    /** When true, the workflow may post a formal PR review decision (approve/request-changes). */
-    ENABLE_FORMAL_REVIEW_DECISION("enableFormalReviewDecision"),
+    /** Opt-in progress comments for review and clarification runs. */
+    ENABLE_PROGRESS_COMMENTS("enableProgressComments"),
 
-    /** Operator-provided criteria for when to approve, request changes, or leave the PR unchanged. */
-    FORMAL_REVIEW_DECISION_PROMPT("formalReviewDecisionPrompt"),
+    /**
+     * When true, the workflow may post a formal PR review decision. The decision itself is computed
+     * from the persisted findings and the thresholds below — it is never asked of the model.
+     */
+    ENABLE_FORMAL_REVIEW_DECISION("enableFormalReviewDecision"),
 
     /** Maximum allowed number of BLOCKER findings for a formal APPROVE decision. */
     BLOCKER_THRESHOLD("blockerThreshold"),
@@ -25,9 +29,23 @@ public enum AgentReviewParam implements WorkflowParamName {
     /** Maximum allowed number of LOW findings for a formal APPROVE decision. */
     LOW_THRESHOLD("lowThreshold"),
 
-    DOUBLE_CHECK_ENABLED("doubleCheckEnabled"),
-    DOUBLE_CHECK_MIN_SEVERITY("doubleCheckMinSeverity"),
-    DOUBLE_CHECK_AI_INTEGRATION_ID("doubleCheckAiIntegrationId");
+    /**
+     * Accept agentic-review feedback and retain supplemental learning evidence. Structured review
+     * generation and rendering do not depend on it.
+     */
+    FEEDBACK_ENABLED("feedbackEnabled"),
+
+    /**
+     * How lessons are created and used: {@code OFF} or {@code CURATED}. See
+     * {@link AgentReviewLearningMode}.
+     */
+    LEARNING_MODE("learningMode"),
+
+    /**
+     * Accounts allowed to propose, activate and disable lessons, one per line. Empty grants nobody;
+     * permission to give feedback is not authority to set repository policy.
+     */
+    LEARNING_MAINTAINERS("learningMaintainers");
 
     private final String key;
 

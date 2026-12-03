@@ -1,8 +1,10 @@
 package org.remus.giteabot.agent.issueimpl;
 
 import org.remus.giteabot.agent.model.ImplementationPlan;
-import org.remus.giteabot.agent.validation.ToolResult;
+import org.remus.giteabot.agent.tools.model.ToolResult;
 import org.remus.giteabot.config.AgentConfigProperties;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
+import org.remus.giteabot.util.TextSupport;
 
 import java.util.List;
 import java.util.Map;
@@ -12,6 +14,8 @@ import java.util.Map;
  * or posted on issues/PRs during the agent workflow.
  */
 public class AgentPromptBuilder {
+
+    private static final String COMMENT_TRUNCATED_MARKER = "\n...(comment truncated)";
 
     private final int maxTreeFilesForContext;
     private final int maxIssueCommentsForContext;
@@ -114,23 +118,30 @@ public class AgentPromptBuilder {
     }
 
     /**
-     * Builds the continuation prompt for follow-up comments.
+     * Builds the continuation prompt for follow-up comments with the issue itself in front.
+     * <p>
+     * The specification is not part of the persisted session history, so after a compaction a
+     * follow-up would otherwise carry the whole discussion and no task at all. The issue block is
+     * emitted first and bounded by the per-comment budget, while the discussion keeps its own
+     * budget below it — a prompt that has to be cut loses comments, never the task.
      */
-    public String buildContinuationPrompt(String userComment) {
-        return userComment;
-    }
-
-    /**
-     * Builds the continuation prompt for follow-up comments with the current issue discussion included.
-     */
-    public String buildContinuationPrompt(String userComment, String issueCommentsContext) {
-        return String.format("""
-                ## New User Comment
-                %s
-                
-                ## Current Issue Comments
-                %s
-                """, userComment != null ? userComment : "", normalizeIssueCommentsContext(issueCommentsContext));
+    public String buildContinuationPrompt(String issueTitle, String issueBody,
+                                          String userComment, String issueCommentsContext) {
+        StringBuilder prompt = new StringBuilder();
+        if (hasText(issueTitle) || hasText(issueBody)) {
+            prompt.append("## Issue\n")
+                    .append("**Title**: ").append(hasText(issueTitle) ? issueTitle : "(none)").append('\n')
+                    .append("**Description**: ")
+                    .append(hasText(issueBody)
+                            ? TextSupport.truncate(issueBody, maxSingleIssueCommentChars, COMMENT_TRUNCATED_MARKER)
+                            : "(none)")
+                    .append("\n\n");
+        }
+        prompt.append("## New User Comment\n")
+                .append(userComment != null ? userComment : "")
+                .append("\n\n## Current Issue Comments\n")
+                .append(normalizeIssueCommentsContext(issueCommentsContext));
+        return prompt.toString();
     }
 
     /**
@@ -155,7 +166,7 @@ public class AgentPromptBuilder {
                 continue;
             }
 
-            body = truncate(body, maxSingleIssueCommentChars);
+            body = TextSupport.truncate(body, maxSingleIssueCommentChars, COMMENT_TRUNCATED_MARKER);
             String header = "### Comment " + (included + 1)
                     + " by " + extractCommentAuthor(comment)
                     + extractCommentTimestamp(comment) + "\n";
@@ -181,21 +192,19 @@ public class AgentPromptBuilder {
     /**
      * Builds a human-readable representation of the repository file tree.
      */
-    public String buildTreeContext(List<Map<String, Object>> tree) {
+    public String buildTreeContext(List<RepositoryTreeEntry> tree) {
         if (tree == null || tree.isEmpty()) {
             return "No files found in repository.";
         }
         StringBuilder sb = new StringBuilder("Repository file tree:\n");
         int count = 0;
-        for (Map<String, Object> entry : tree) {
+        for (RepositoryTreeEntry entry : tree) {
             if (count >= maxTreeFilesForContext) {
                 sb.append("... (truncated, ").append(tree.size() - count).append(" more files)\n");
                 break;
             }
-            String type = (String) entry.getOrDefault("type", "blob");
-            String path = (String) entry.getOrDefault("path", "");
-            if ("blob".equals(type)) {
-                sb.append("  ").append(path).append("\n");
+            if (entry.isFile()) {
+                sb.append("  ").append(entry.path()).append("\n");
             }
             count++;
         }
@@ -270,11 +279,8 @@ public class AgentPromptBuilder {
         return "";
     }
 
-    private String truncate(String text, int maxChars) {
-        if (text.length() <= maxChars) {
-            return text;
-        }
-        return text.substring(0, maxChars) + "\n...(comment truncated)";
+    private static boolean hasText(String text) {
+        return text != null && !text.isBlank();
     }
 
     /**
@@ -402,7 +408,7 @@ public class AgentPromptBuilder {
                 You modified files but did not call any build / test tool in this round, \
                 so the change is unverified. Before we can open the pull request you must \
                 run the project's own build through a validation tool call (for example \
-                `mvn test -q -B`, `gradle build -q`, `npm test`, `cargo build`, `go build ./...`, \
+                `mvn test -q -B`, `gradle build -q`, `npm test`, `yarn test`, `cargo build`, `go build ./...`, \
                 `dotnet test`, etc.), with arguments appropriate for this repository.
                 
                 Please issue one more round that:

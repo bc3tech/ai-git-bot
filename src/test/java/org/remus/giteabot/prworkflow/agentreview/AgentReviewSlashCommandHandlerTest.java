@@ -3,14 +3,16 @@ package org.remus.giteabot.prworkflow.agentreview;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.notification.CommentAcknowledgement;
 import org.remus.giteabot.prworkflow.PrWorkflowOrchestrator;
-import org.remus.giteabot.prworkflow.config.WorkflowConfiguration;
 import org.remus.giteabot.prworkflow.config.WorkflowSelectionService;
+import org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.model.CommentId;
 
 import java.util.List;
 import java.util.Map;
@@ -22,6 +24,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.event.WebhookPayloads.commentPayload;
 
 /**
  * Unit tests for the agentic-review slash command handler. The handler must:
@@ -39,23 +42,22 @@ class AgentReviewSlashCommandHandlerTest {
 
     private PrWorkflowOrchestrator orchestrator;
     private WorkflowSelectionService selectionService;
-    private GiteaClientFactory giteaClientFactory;
     private RepositoryApiClient repoClient;
     private AgentReviewSlashCommandHandler handler;
 
     private Bot bot;
-    private WorkflowConfiguration workflowConfig;
 
     @BeforeEach
     void setUp() {
         orchestrator = mock(PrWorkflowOrchestrator.class);
         selectionService = mock(WorkflowSelectionService.class);
-        giteaClientFactory = mock(GiteaClientFactory.class);
+        RepositoryPlatformFactory repositoryPlatformFactory = mock(RepositoryPlatformFactory.class);
         repoClient = mock(RepositoryApiClient.class);
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repoClient);
-        handler = new AgentReviewSlashCommandHandler(orchestrator, selectionService, giteaClientFactory);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repoClient);
+        handler = new AgentReviewSlashCommandHandler(orchestrator, selectionService, repositoryPlatformFactory,
+                new CommentAcknowledgement(repositoryPlatformFactory));
 
-        workflowConfig = new WorkflowConfiguration();
+        WorkflowConfiguration workflowConfig = new WorkflowConfiguration();
         workflowConfig.setId(7L);
         workflowConfig.setName("Review Bot Config");
 
@@ -70,7 +72,7 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void dispatchesOnClarifyCommand() {
-        WebhookPayload payload = payloadWithComment("@ai-bot clarify Why did you flag this?");
+        WebhookPayload payload = commentPayload("@ai-bot clarify Why did you flag this?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -89,7 +91,7 @@ class AgentReviewSlashCommandHandlerTest {
     void doesNotDispatchOnClarifyNoTrailingText() {
         // @bot clarify with nothing after (question is blank) — rejected
         // so other handlers or the normal fallback path can proceed.
-        WebhookPayload payload = payloadWithComment("@ai-bot clarify");
+        WebhookPayload payload = commentPayload("@ai-bot clarify");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -99,7 +101,7 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void dispatchesOnClarifyCaseInsensitive() {
-        WebhookPayload payload = payloadWithComment("@ai-bot CLARIFY Is this safe?");
+        WebhookPayload payload = commentPayload("@ai-bot CLARIFY Is this safe?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -115,7 +117,7 @@ class AgentReviewSlashCommandHandlerTest {
     @Test
     void dispatchesFallbackOnFreeformMention() {
         // @bot <text> without "clarify" — fallback catch-all
-        WebhookPayload payload = payloadWithComment("@ai-bot what about the error handling?");
+        WebhookPayload payload = commentPayload("@ai-bot what about the error handling?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -131,7 +133,7 @@ class AgentReviewSlashCommandHandlerTest {
     @Test
     void doesNotDispatchFallbackOnEmptyMention() {
         // @bot with nothing after it — fallback catches but question is blank
-        WebhookPayload payload = payloadWithComment("@ai-bot");
+        WebhookPayload payload = commentPayload("@ai-bot");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -141,7 +143,7 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void ignoresUnrelatedComment() {
-        WebhookPayload payload = payloadWithComment("No mention here");
+        WebhookPayload payload = commentPayload("No mention here");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -152,7 +154,7 @@ class AgentReviewSlashCommandHandlerTest {
     @Test
     void doesNotDispatchWhenAgenticReviewDisabled() {
         when(selectionService.enabledWorkflowKeys(7L)).thenReturn(List.of("review"));
-        WebhookPayload payload = payloadWithComment("@ai-bot clarify Why?");
+        WebhookPayload payload = commentPayload("@ai-bot clarify Why?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -163,7 +165,7 @@ class AgentReviewSlashCommandHandlerTest {
     @Test
     void ignoresWhenBotHasNoWorkflowConfiguration() {
         bot.setWorkflowConfiguration(null);
-        WebhookPayload payload = payloadWithComment("@ai-bot clarify Why?");
+        WebhookPayload payload = commentPayload("@ai-bot clarify Why?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -183,20 +185,20 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void addsEyesReactionWhenSlashCommandRecognised() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot clarify Why?", 4242L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot clarify Why?", CommentId.NumericCommentId.of(4242L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
         assertThat(handled).isTrue();
-        verify(repoClient).addReaction("acme", "web", 4242L, "eyes");
+        verify(repoClient).addReaction("acme", "web", CommentId.NumericCommentId.of(4242L), "eyes");
     }
 
     @Test
     void doesNotReactWhenAgenticReviewDisabled() {
         when(selectionService.enabledWorkflowKeys(7L)).thenReturn(List.of("review"));
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot clarify Why?", 99L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot clarify Why?", CommentId.NumericCommentId.of(99L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -206,8 +208,8 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void doesNotReactOnUnrelatedComment() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "No mention here", 100L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "No mention here", CommentId.NumericCommentId.of(100L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -217,8 +219,8 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void reactionFailureDoesNotBlockDispatch() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot clarify Why?", 7L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot clarify Why?", CommentId.NumericCommentId.of(7L), "acme", "web");
         org.mockito.Mockito.doThrow(new RuntimeException("API down"))
                 .when(repoClient).addReaction(any(), any(), any(), any());
 
@@ -231,7 +233,7 @@ class AgentReviewSlashCommandHandlerTest {
     @Test
     void dispatchesFallbackOnNonClarifyFreeformMention() {
         // "review again" without the "clarify" keyword — still caught by fallback
-        WebhookPayload payload = payloadWithComment("@ai-bot review again please");
+        WebhookPayload payload = commentPayload("@ai-bot review again please");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -246,7 +248,7 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void botMentionAtStartOfCommentMatches() {
-        WebhookPayload payload = payloadWithComment("@ai-bot clarify Is this a bug?");
+        WebhookPayload payload = commentPayload("@ai-bot clarify Is this a bug?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -255,34 +257,10 @@ class AgentReviewSlashCommandHandlerTest {
 
     @Test
     void botMentionInMiddleOfCommentMatches() {
-        WebhookPayload payload = payloadWithComment("Thanks for the review! @ai-bot clarify Why is this unsafe?");
+        WebhookPayload payload = commentPayload("Thanks for the review! @ai-bot clarify Why is this unsafe?");
 
         boolean handled = handler.tryHandle(bot, payload);
 
         assertThat(handled).isTrue();
-    }
-
-    private WebhookPayload payloadWithComment(String body) {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setBody(body);
-        payload.setComment(comment);
-        return payload;
-    }
-
-    private WebhookPayload payloadWithCommentAndIdentity(String body, long commentId,
-                                                         String owner, String repo) {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(commentId);
-        comment.setBody(body);
-        payload.setComment(comment);
-        WebhookPayload.Repository repository = new WebhookPayload.Repository();
-        repository.setName(repo);
-        WebhookPayload.Owner ownerUser = new WebhookPayload.Owner();
-        ownerUser.setLogin(owner);
-        repository.setOwner(ownerUser);
-        payload.setRepository(repository);
-        return payload;
     }
 }

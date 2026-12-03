@@ -30,14 +30,10 @@
                             <label for="name" class="form-label" th:text="#{label.name}">Name</label>
                             <input type="text" class="form-control" id="name" th:field="*{name}"
                                    th:placeholder="#{placeholder.botName}" placeholder="e.g. Code Review Bot" required/>
-                        </div>
-                        <div class="col-md-6">
-                            <label for="username" class="form-label" th:text="#{label.username}">Username</label>
-                            <input type="text" class="form-control" id="username" th:field="*{username}"
-                                   th:placeholder="#{placeholder.botUsername}" placeholder="Bot username on the Git platform" required/>
+                            <div class="form-text" th:text="#{help.bot.name}">A friendly name to identify this bot.</div>
                         </div>
 
-                        <div class="col-12">
+                        <div class="col-md-6">
                             <label for="systemPromptId" class="form-label" th:text="#{label.systemPrompt}">System Prompt</label>
                             <div class="input-group">
                                 <select class="form-select" id="systemPromptId" name="systemPromptId"
@@ -73,7 +69,8 @@
                             <select class="form-select" id="gitIntegrationId" name="gitIntegrationId" required>
                                 <option value="" th:text="#{message.selectGitIntegration}">Select a Git integration...</option>
                                 <option th:each="git : ${gitIntegrations}"
-                                        th:value="${git.id}" th:text="${git.name}"
+                                        th:value="${git.id}"
+                                        th:text="${gitUsernames[git.id] != null} ? |${git.name} (${gitUsernames[git.id]})| : ${git.name}"
                                         th:selected="${bot.gitIntegration != null and bot.gitIntegration.id == git.id}">
                                 </option>
                             </select>

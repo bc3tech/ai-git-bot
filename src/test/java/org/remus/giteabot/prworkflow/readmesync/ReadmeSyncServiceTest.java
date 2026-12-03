@@ -1,20 +1,29 @@
 package org.remus.giteabot.prworkflow.readmesync;
 
+import org.remus.giteabot.util.GlobSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.tools.ToolCatalog;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.config.AgentConfigProperties;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.repository.model.PullRequestDetails;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -25,6 +34,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -39,27 +51,31 @@ import static org.mockito.Mockito.when;
 class ReadmeSyncServiceTest {
 
     private RepositoryApiClient repoClient;
+    private RepositoryPlatform platform;
     private WorkspaceService workspaceService;
+    private final Workspace managedWorkspace = org.mockito.Mockito.mock(Workspace.class);
     private ReadmeSyncAgent agent;
     private ReadmeSyncService service;
 
     @BeforeEach
     void setUp() {
         repoClient = mock(RepositoryApiClient.class);
+        platform = TestPlatforms.of(repoClient);
         workspaceService = mock(WorkspaceService.class);
         agent = mock(ReadmeSyncAgent.class);
         AiClient aiClient = mock(AiClient.class);
         SystemPrompt systemPrompt = new SystemPrompt();
-        service = new ReadmeSyncService(repoClient, aiClient, systemPrompt, workspaceService, agent);
+        service = new ReadmeSyncService(platform, aiClient, systemPrompt, workspaceService, agent,
+                mock(WorkflowToolSurfaceFactory.class));
 
         when(repoClient.getPullRequestDiff(anyString(), anyString(), anyLong()))
                 .thenReturn("diff --git a/x b/x\n+change");
     }
 
     private ReadmeSyncService.Request request(WebhookPayload payload, SuiteLifecycleMode mode) {
-        PrWorkflowContext ctx = new PrWorkflowContext(new org.remus.giteabot.admin.Bot(),
+        PrWorkflowContext ctx = new PrWorkflowContext(new org.remus.giteabot.admin.entity.Bot(),
                 payload, 1L, (n, l) -> { }, () -> false);
-        return new ReadmeSyncService.Request(ctx, List.of("README.md"), 12, mode, null);
+        return new ReadmeSyncService.Request(ctx, GlobSet.of(List.of("README.md")), 12, mode, null);
     }
 
     /** issue_comment-style payload: repo + PR number present, but no head ref. */
@@ -79,7 +95,7 @@ class ReadmeSyncServiceTest {
 
     @Test
     void missingHeadRef_andApiCannotResolve_skipsWithoutCommitting() {
-        when(repoClient.getPullRequestDetails("acme", "my-repo", 42L)).thenReturn(Map.of());
+        when(repoClient.getPullRequestDetails("acme", "my-repo", 42L)).thenReturn(Optional.empty());
 
         ReadmeSyncService.Result result = service.run(
                 request(payloadWithoutHeadRef(), SuiteLifecycleMode.COMMIT_TO_PR));
@@ -87,11 +103,11 @@ class ReadmeSyncServiceTest {
         assertThat(result.status()).isEqualTo(ReadmeSyncService.Result.Status.SKIPPED);
         // The critical guarantee: no clone and no push to any (default) branch.
         verify(workspaceService, never()).prepareWorkspace(
-                any(RepositoryApiClient.class), anyString(), anyString(), anyString(), anyLong());
-        verify(workspaceService, never()).prepareWritablePullRequestWorkspace(
-                any(RepositoryApiClient.class), anyString(), anyString(), anyString(), anyLong());
-        verify(workspaceService, never()).commitAndPush(
-                any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+                any(RepositoryPlatform.class), anyString(), anyString(), anyString(), anyLong());
+        verify(workspaceService, never()).preparePullRequestWorkspace(
+                any(RepositoryPlatform.class), anyString(), anyString(), anyString(), anyLong(),
+                eq(PullRequestWorkspaceMode.PUSH_BACK));
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean());
         // And it must never substitute the default branch.
         verify(repoClient, never()).getDefaultBranch(anyString(), anyString());
     }
@@ -99,18 +115,20 @@ class ReadmeSyncServiceTest {
     @Test
     void missingHeadRef_butApiResolvesIt_clonesThatBranch() {
         when(repoClient.getPullRequestDetails("acme", "my-repo", 42L))
-                .thenReturn(Map.of("head", Map.of("ref", "feature/login")));
+                .thenReturn(Optional.of(new PullRequestDetails(null, null, null, "feature/login", null, null, null)));
         // Fail the workspace prep so the run stops right after resolution — we only
         // assert which branch it tried to clone.
-        when(workspaceService.prepareWritablePullRequestWorkspace(
-                eq(repoClient), anyString(), anyString(), anyString(), anyLong()))
+        when(workspaceService.preparePullRequestWorkspace(
+                eq(platform), anyString(), anyString(), anyString(), anyLong(),
+                eq(PullRequestWorkspaceMode.PUSH_BACK)))
                 .thenReturn(WorkspaceResult.failure("stop here"));
 
         service.run(request(payloadWithoutHeadRef(), SuiteLifecycleMode.COMMIT_TO_PR));
 
         ArgumentCaptor<String> branch = ArgumentCaptor.forClass(String.class);
-        verify(workspaceService).prepareWritablePullRequestWorkspace(
-                eq(repoClient), eq("acme"), eq("my-repo"), branch.capture(), eq(42L));
+        verify(workspaceService).preparePullRequestWorkspace(
+                eq(platform), eq("acme"), eq("my-repo"), branch.capture(), eq(42L),
+                eq(PullRequestWorkspaceMode.PUSH_BACK));
         assertThat(branch.getValue()).isEqualTo("feature/login");
         verify(repoClient, never()).getDefaultBranch(anyString(), anyString());
     }
@@ -121,15 +139,17 @@ class ReadmeSyncServiceTest {
         WebhookPayload.Head head = new WebhookPayload.Head();
         head.setRef("feature/from-payload");
         payload.getPullRequest().setHead(head);
-        when(workspaceService.prepareWritablePullRequestWorkspace(
-                eq(repoClient), anyString(), anyString(), anyString(), anyLong()))
+        when(workspaceService.preparePullRequestWorkspace(
+                eq(platform), anyString(), anyString(), anyString(), anyLong(),
+                eq(PullRequestWorkspaceMode.PUSH_BACK)))
                 .thenReturn(WorkspaceResult.failure("stop here"));
 
         service.run(request(payload, SuiteLifecycleMode.COMMIT_TO_PR));
 
         ArgumentCaptor<String> branch = ArgumentCaptor.forClass(String.class);
-        verify(workspaceService).prepareWritablePullRequestWorkspace(
-                eq(repoClient), eq("acme"), eq("my-repo"), branch.capture(), eq(42L));
+        verify(workspaceService).preparePullRequestWorkspace(
+                eq(platform), eq("acme"), eq("my-repo"), branch.capture(), eq(42L),
+                eq(PullRequestWorkspaceMode.PUSH_BACK));
         assertThat(branch.getValue()).isEqualTo("feature/from-payload");
         verify(repoClient, never()).getPullRequestDetails(anyString(), anyString(), anyLong());
     }
@@ -148,8 +168,7 @@ class ReadmeSyncServiceTest {
 
         assertThat(result.status()).isEqualTo(ReadmeSyncService.Result.Status.FAILED);
         verify(workspaceService, never()).prepareWorkspace(any(), anyString(), anyString(), anyString(), anyLong());
-        verify(workspaceService, never()).commitAndPush(
-                any(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean());
     }
 
     @Test
@@ -161,18 +180,18 @@ class ReadmeSyncServiceTest {
         head.setRef("feature/docs");
         payload.getPullRequest().setHead(head);
         when(workspaceService.prepareWorkspace(
-                repoClient, "acme", "my-repo", "feature/docs", 42L))
-                .thenReturn(WorkspaceResult.success(workspace));
-        when(agent.write(any(), any(), anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
+                platform, "acme", "my-repo", "feature/docs", 42L))
+                .thenReturn(WorkspaceResult.success(managedWorkspace));
+        when(managedWorkspace.path()).thenReturn(workspace);
+        when(agent.write(any(), any(), any(), anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenAnswer(invocation -> {
-                    ReadmeSyncToolContext toolContext = invocation.getArgument(1);
+                    ReadmeSyncToolContext toolContext = invocation.getArgument(2);
                     Files.writeString(workspace.resolve("README.md"), "after");
                     toolContext.recordUpdated("README.md");
                     return new ReadmeSyncAgent.Result(1, "updated", false);
                 });
-        when(workspaceService.listChangedFiles(workspace)).thenReturn(List.of("README.md"));
-        when(workspaceService.commitAndPush(eq(workspace), anyString(), anyString(),
-                anyString(), anyString(), eq(true), any(Runnable.class))).thenReturn(true);
+        when(managedWorkspace.listChangedFiles()).thenReturn(List.of("README.md"));
+        when(managedWorkspace.commitAndPush(anyString(), anyString(), eq(true), any(Runnable.class))).thenReturn(true);
         when(repoClient.createPullRequest(eq("acme"), eq("my-repo"), anyString(), anyString(),
                 anyString(), eq("feature/docs"))).thenReturn(null);
 
@@ -181,5 +200,37 @@ class ReadmeSyncServiceTest {
 
         assertThat(result.status()).isEqualTo(ReadmeSyncService.Result.Status.FAILED);
         assertThat(result.summary()).contains("follow-up PR creation failed");
+    }
+
+    /**
+     * Regression for #633: an AI call that fails (after the provider retries) must fail the
+     * workflow with a failure comment, not end it as "No documentation changes needed".
+     */
+    @Test
+    void aiFailure_failsTheWorkflowInsteadOfReportingNoChanges(@TempDir Path workspace) throws Exception {
+        Files.writeString(workspace.resolve("README.md"), "before");
+        WebhookPayload payload = payloadWithoutHeadRef();
+        WebhookPayload.Head head = new WebhookPayload.Head();
+        head.setRef("feature/docs");
+        payload.getPullRequest().setHead(head);
+        when(workspaceService.preparePullRequestWorkspace(platform, "acme", "my-repo", "feature/docs", 42L,
+                PullRequestWorkspaceMode.PUSH_BACK)).thenReturn(WorkspaceResult.success(managedWorkspace));
+        when(managedWorkspace.path()).thenReturn(workspace);
+        AiClient failingAi = mock(AiClient.class);
+        when(failingAi.chat(anyList(), anyString(), anyString(), any(), anyInt()))
+                .thenThrow(new IllegalStateException("OpenRouter request failed (HTTP 429)"));
+        ReadmeSyncService realAgentService = new ReadmeSyncService(platform, failingAi, new SystemPrompt(),
+                workspaceService, new ReadmeSyncAgent(new ToolCatalog(new AgentConfigProperties()),
+                        mock(ReadmeSyncToolExecutor.class)),
+                mock(WorkflowToolSurfaceFactory.class));
+
+        ReadmeSyncService.Result result = realAgentService.run(request(payload, SuiteLifecycleMode.COMMIT_TO_PR));
+
+        assertThat(result.status()).isEqualTo(ReadmeSyncService.Result.Status.FAILED);
+        assertThat(result.summary()).isEqualTo("OpenRouter request failed (HTTP 429)");
+        verify(repoClient).postPullRequestComment(eq("acme"), eq("my-repo"), eq(42L),
+                contains("unexpected error: OpenRouter request failed (HTTP 429)"));
+        verify(repoClient, never()).postReviewComment(anyString(), anyString(), anyLong(), anyString());
+        verify(managedWorkspace, never()).commitAndPush(anyString(), anyString(), anyBoolean(), any(Runnable.class));
     }
 }

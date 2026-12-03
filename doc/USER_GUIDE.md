@@ -2,7 +2,7 @@
 
 ## Overview
 
-AI-Git-Bot is a **Gateway application** that provides a web-based management interface for creating and managing AI-powered code review bots. Each bot connects an AI provider (Anthropic, OpenAI, OpenRouter, Google AI, Ollama, or llama.cpp) with a Git provider (Gitea, GitHub, GitHub Enterprise, GitLab, or Bitbucket Cloud) and has its own unique webhook URL. The Gateway architecture allows you to manage multiple bots with different configurations across different Git platforms — all from a single dashboard.
+AI-Git-Bot is a **Gateway application** that provides a web-based management interface for creating and managing AI-powered code review bots. Each bot connects an AI provider (Anthropic, OpenAI, OpenRouter, Google AI, Ollama, or llama.cpp) with a Git provider (Gitea, GitHub, GitHub Enterprise, GitLab, Bitbucket Cloud, or Azure DevOps) and has its own unique webhook URL. The Gateway architecture allows you to manage multiple bots with different configurations across different Git platforms — all from a single dashboard.
 
 Besides classic pull-request review bots, AI-Git-Bot also supports **issue-based agent workflows** and **opt-in PR workflows**:
 
@@ -33,7 +33,9 @@ The dashboard (`/dashboard`) provides an overview of all your bots and key stati
 - **Active Bots**: Number of enabled bots
 - **Total Webhook Calls**: Sum of all webhook calls across all bots
 - **AI Tokens**: Total tokens sent to and received from AI providers (taken from the AI usage audit log)
-- **AI Errors**: Number of failed AI interactions (e.g. HTTP 401 responses from a provider) in the last 7 days. The card turns red when errors occurred and links to the [Usage page](#usage) for details.
+- **AI Errors**: Number of failed AI calls (e.g. HTTP 401 responses from a provider) in the last 7 days. A request that failed but was retried successfully does not count. The card turns red when errors occurred and links to the [Workflow runs page](#workflow-runs), filtered to runs with failed AI calls that started in the same 7 days.
+
+**Recent workflow runs** lists the 5 most recently started runs with their state and warnings, workflow type, bot, trigger, start and duration. Each row opens the run expanded on the [Workflow runs page](#workflow-runs); **View all** opens the full list.
 
 The bot table shows each bot's name, status, integrations, and recent activity.
 
@@ -52,26 +54,6 @@ When no language has been chosen, the interface follows your browser's `Accept-L
 
 Only the web UI is localized. Everything the bot says or sends to an AI model — system prompts, tool descriptions, and log output — remains in English.
 
-## Usage
-
-The Usage page (`/usage`) audits all AI provider interactions. It contains two collapsible sections (expand/collapse them individually or with the *Expand all* / *Collapse all* buttons, like on the System settings page):
-
-### AI usage
-
-A paginated table (20 entries per page) of every AI interaction with the columns **Timestamp**, **AI-Integration**, **Session-ID**, **Round**, **Input tokens**, **Output tokens**, **Cache creation input tokens**, **Cache read input tokens**, and **Details**. The Session-ID has the form `owner/repo#number` and identifies the pull request or issue that triggered the interaction. The **Round** column shows which round of the agent loop produced the interaction — useful to see how deep into a loop a run got — and is **—** for single-shot calls that are not part of an agent loop (a plain code review or a triage classification, for example). Click a column header to sort ascending/descending. Use **Clear all** in the section header (a confirmation dialog is shown) to remove all recorded usage entries.
-
-Click the **Raw** button in the **Details** column to open a modal showing the raw JSON request sent to the AI provider and the raw JSON response received back. This is useful for debugging provider-specific behavior, token accounting discrepancies, or unexpected completions.
-
-Raw payload capture is **disabled by default** because the payloads can be large and may contain sensitive prompt content. When disabled, the **Details** column is hidden from the AI usage table entirely. To enable it, set the configuration property `ai-usage.raw-payloads-enabled=true` (for example, in `application.properties`, `application.yml`, or via the `AI_USAGE_RAW_PAYLOADS_ENABLED` environment variable when running under Docker). You can also cap the stored payload size with `ai-usage.max-raw-payload-length` (default: 65535, which matches the `ai_usage_log.raw_request` / `raw_response` column size). The modal shows **—** when a payload is not available.
-
-### Errors
-
-A paginated table (20 entries per page) of failed AI interactions — for example when a provider responds with an HTTP error code such as `401 Unauthorized`. Columns: **Timestamp**, **AI-Integration**, **Session-ID**, and **Error-Log**. Click *Stack trace* on an entry to expand the full stack trace. The complete error log (respecting the active timespan filter) can be downloaded with **Export as JSON**.
-
-### Timespan filter
-
-Both tables can be restricted to a timespan with the **From**/**To** date filter at the top of the page. The filter also applies to the JSON export of the error log.
-
 ## Managing AI Integrations
 
 AI Integrations define connections to AI providers. Navigate to **AI Integrations** from the dashboard or navbar.
@@ -85,44 +67,45 @@ AI Integrations define connections to AI providers. Navigate to **AI Integration
      
      | Provider | Default API URL | Suggested Models |
      |----------|-----------------|------------------|
-     | `anthropic` | `https://api.anthropic.com` | claude-opus-4-7, claude-sonnet-4-6, claude-haiku-4-5-20251001 |
-     | `openai` | `https://api.openai.com` | gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex |
-     | `openrouter` | `https://openrouter.ai/api` | `openrouter/auto`, `deepseek/deepseek-v4.1-flash`, `z-ai/glm-5.3-flash`, `xiaomi/mimo-v2.6-flash` |
-     | `google` | `https://generativelanguage.googleapis.com` | gemini-2.5-pro, gemini-2.5-flash, gemini-2.0-flash |
-     | `ollama` | `http://localhost:11434` | *(user-configured)* |
-     | `llamacpp` | `http://localhost:8081` | *(user-configured)* |
+     | Anthropic | `https://api.anthropic.com` | claude-fable-5-1, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5 |
+     | OpenAI | `https://api.openai.com` | gpt-6-astra, gpt-6.1-sol, gpt-6-luna |
+     | OpenRouter | `https://openrouter.ai/api` | `openrouter/auto`, `deepseek/deepseek-v4.1-flash`, `z-ai/glm-5.3-flash`, `xiaomi/mimo-v2.6-flash` |
+     | Google Gemini | `https://generativelanguage.googleapis.com` | gemini-4-argon, gemini-3.8-flash, gemini-3.5-flash-lite |
+     | Ollama | `http://localhost:11434` | *(user-configured)* |
+     | llama.cpp | `http://localhost:8081` | *(user-configured)* |
      
-   - **API URL**: Pre-filled based on provider; customize for self-hosted or proxy setups. OpenRouter uses a read-only, region-derived official URL.
+   - **API URL**: Pre-filled based on provider; customize for self-hosted or proxy setups. For OpenRouter the URL is shown as text and determined by the selected region.
    - **API Key**: Your API key (encrypted at rest when `APP_ENCRYPTION_KEY` is configured; not needed for Ollama or llama.cpp)
    - **API Version**: API version string (Anthropic only, e.g., `2023-06-01`)
    - **Model**: Select from the dropdown for suggested models, or type a custom model name
-   - **Model Flavor**: Available flavors are listed under the field. OpenRouter currently accepts only `standard` (provider default); see the OpenAI-compatible section for OpenAI flavors.
-   - **Max Tokens**: Maximum tokens per AI response (default: 4096)
+   - **Model Flavor**: Shown only for providers that offer flavors (currently OpenAI); available flavors are listed under the field. See the OpenAI-compatible section for details.
+   - **Max Tokens**: Maximum tokens per AI response, used for reviews and comment replies (default: 16000 for hosted providers, 4096 for Ollama and llama.cpp)
    - **Parallel Worker Limit**: Maximum number of jobs that may run at the same time for this integration (`0` = unlimited, `1`–`20` = cap). See [Parallel worker limit](#parallel-worker-limit)
-   - **Max Diff Chars Per Chunk**: Maximum characters per diff chunk (default: 120000)
-   - **Max Diff Chunks**: Maximum number of diff chunks to process (default: 8)
-   - **Retry Truncated Chunk Chars**: Truncated chunk size for retries (default: 60000)
+   - **Context Window (tokens)**: The model's total context window, used for proactive history compaction
+   - **Token prices (optional)**: Price per million input, output, cache-write and cache-read tokens, in the currency of the [Review quality](#review-quality) assumptions. The cost of every AI call is computed with the prices in effect when it is recorded and stored with it, so a price change applies from then on and never changes past cost. Leave empty to record tokens only. Cache prices fall back to the input price.
 3. Click **Save**
+
+Diff chunking for reviews (**Max diff chars per chunk**, **Max diff chunks**, **Retry truncated chunk chars**) is configured per review workflow, not on the AI Integration.
 
 ### Provider-Specific Notes
 
 #### Anthropic
 - Requires an API key
 - API version defaults to `2023-06-01` if not specified
-- Suggested models: claude-opus-4-7 (most capable), claude-sonnet-4-6 (balanced), claude-haiku-4-5-20251001 (fastest)
+- Suggested models: claude-fable-5-1 (most capable), claude-opus-5-5, claude-sonnet-5-5 (balanced), claude-haiku-5-5 (fastest)
 
 #### OpenAI
 - Requires an API key
 - Compatible with OpenAI API proxies by changing the API URL
-- Suggested models: gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex
-- **Model Flavor** (this provider only): `Standard` sends no extra request fields. `No reasoning effort` sends `reasoning_effort: "none"` — use it when a gateway in front of the model (e.g. for `gpt-5.6-sol`) injects a default `reasoning_effort` and the provider rejects function tools on `/v1/chat/completions`
+- Suggested models: gpt-6-astra (flagship), gpt-6.1-sol (balanced), gpt-6-luna (fastest)
+- **Model Flavor** (this provider only): `Standard` sends no extra request fields. `No reasoning effort` sends `reasoning_effort: "none"` — use it when a gateway in front of the model (e.g. for `gpt-6-luna`) injects a default `reasoning_effort` and the provider rejects function tools on `/v1/chat/completions`
 
 #### OpenRouter
 
-- Select **openrouter**, enter an **inference API key**, choose a suggested model or enter an exact model ID (usually `author/model`), and set your response/context limits. Suggestions are bundled examples, not a live catalog or availability guarantee; check the current [model catalog](https://openrouter.ai/models?order=most-popular) and enter another model ID when needed. Custom model IDs remain supported without changing configuration files or requesting the catalog during inference.
-- Configure **Routing and privacy**: Global (default), EU or US. EU/US are Enterprise in-region routes and require account eligibility. The API root is fixed by the selected region; custom proxies use the generic `openai` provider.
+- Select **OpenRouter**, enter an **inference API key**, choose a suggested model or enter an exact model ID (usually `author/model`), and set your response/context limits. Suggestions are bundled examples, not a live catalog or availability guarantee; check the current [model catalog](https://openrouter.ai/models?order=most-popular) and enter another model ID when needed. Custom model IDs remain supported without changing configuration files or requesting the catalog during inference.
+- Configure **Routing and privacy**: Global (default), EU or US. EU/US are Enterprise in-region routes and require account eligibility. The API root is fixed by the selected region; custom proxies use the generic **OpenAI** provider.
 - When entering or replacing a key, the server checks `/v1/key` at the selected official host, rejects management/provisioning keys, and verifies the region is allowed. Missing or invalid key-type flags fail closed. An omitted `allowed_data_regions` is accepted only for Global; EU/US require an explicit matching entitlement. Explicit restrictions must be an array containing the selected region. See the [OpenRouter key response schema](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key). Validation runs outside database transactions. HTTP redirects are disabled for key checks and inference.
-- Leave the key blank on edit to keep it **only for the same provider**. A provider change requires a newly entered key or an explicit **Clear** for providers that allow keyless saves. Switching an existing generic OpenRouter integration from `openai` to `openrouter` therefore requires re-entering its key. Keys use the existing encrypted storage when `APP_ENCRYPTION_KEY` is configured.
+- Leave the key blank on edit to keep it **only for the same provider**. A provider change requires a newly entered key or an explicit **Clear** for providers that allow keyless saves. Switching an existing generic OpenRouter integration from **OpenAI** to **OpenRouter** therefore requires re-entering its key. Keys use the existing encrypted storage when `APP_ENCRYPTION_KEY` is configured.
 - Existing OpenRouter keys are not rechecked on ordinary settings edits. Changing the region rechecks the retained key against the new route; to recheck a key otherwise, enter it again. OpenRouter integrations cannot be saved without a key, including after using **Clear**; enter a replacement before saving.
 - **Provider data collection** defaults to **Deny**; **Require zero data retention (ZDR)** defaults to off. Requests always require the configured parameters and disable provider fallbacks. A missing compatible route fails explicitly rather than weakening the settings.
 - ZDR and data collection are independent routing filters. When ZDR is enabled, only ZDR endpoints are eligible even if data collection is set to **Allow**; **Allow** does not override ZDR. Both selections are preserved rather than silently normalised.
@@ -134,8 +117,8 @@ AI Integrations define connections to AI providers. Navigate to **AI Integration
 #### Google AI
 - Requires a Gemini API key from Google AI Studio; the key is encrypted at rest when `APP_ENCRYPTION_KEY` is configured
 - Uses the Gemini REST API at `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
-- Suggested models: gemini-2.5-pro, gemini-2.5-flash, gemini-2.0-flash
-- Enter model names without the `models/` prefix (for example, `gemini-2.5-flash`) or with the prefix if copied from Google documentation
+- Suggested models: gemini-4-argon (most capable), gemini-3.8-flash, gemini-3.5-flash-lite (fastest)
+- Enter model names without the `models/` prefix (for example, `gemini-3.8-flash`) or with the prefix if copied from Google documentation
 - Leave **API Version** blank; the integration currently targets the Gemini REST `v1beta` API surface
 - Invalid API keys or model names are returned as Google AI request failures with the provider's error message; API keys are sent in the `x-goog-api-key` header and are not included in logged URLs
 
@@ -143,7 +126,7 @@ To create a Google AI integration in the admin UI:
 
 | Field | What to enter |
 |-------|---------------|
-| **Provider Type** | Select `gemini`. The saved provider type is `google`. |
+| **Provider Type** | Select **Google Gemini**. |
 | **API URL** | Keep the default `https://generativelanguage.googleapis.com` unless you are using a compatible proxy. |
 | **API Key** | Enter your Gemini API key from Google AI Studio. |
 | **API Version** | Leave blank. |
@@ -152,25 +135,25 @@ To create a Google AI integration in the admin UI:
 
 ##### OpenAI-Compatible APIs
 
-The `openai` integration uses the OpenAI Chat Completions-compatible request and response format. Third-party hosted providers, API gateways, and self-hosted tools can often be used with this integration when they expose a sufficiently compatible `/v1/chat/completions` endpoint. Compatibility depends on the provider and model; these examples are documented configuration patterns, not a guarantee that every advertised OpenAI-compatible API will work.
+The **OpenAI** integration uses the OpenAI Chat Completions-compatible request and response format. Third-party hosted providers, API gateways, and self-hosted tools can often be used with this integration when they expose a sufficiently compatible `/v1/chat/completions` endpoint. Compatibility depends on the provider and model; these examples are documented configuration patterns, not a guarantee that every advertised OpenAI-compatible API will work.
 
 Configure OpenAI-compatible providers in **AI Integrations → New Integration**:
 
 | Field | What to enter |
 |-------|---------------|
-| **Provider Type** | Select `openai`. |
+| **Provider Type** | Select **OpenAI**. |
 | **API URL** | Enter the provider base URL before the `/v1/chat/completions` path. For example, if provider docs show `https://example.com/api/v1/chat/completions`, enter `https://example.com/api`. |
 | **API Key** | Enter the provider API key. For local tools that do not enforce authentication, enter a placeholder value such as `local` if the server accepts or ignores it. |
 | **API Version** | Leave blank. This field is only used for Anthropic integrations. |
 | **Model** | Enter the provider's exact model identifier, including any provider-specific prefix. |
-| **Model Flavor** | Keep the default `Standard` unless the selected model rejects function tools because of an injected `reasoning_effort` (see Troubleshooting). Select `No reasoning effort` for reasoning models such as `gpt-5.6-sol` used through a gateway that injects a default `reasoning_effort`. The field is only shown for providers that offer flavors. |
+| **Model Flavor** | Keep the default `Standard` unless the selected model rejects function tools because of an injected `reasoning_effort` (see Troubleshooting). Select `No reasoning effort` for reasoning models such as `gpt-6-luna` used through a gateway that injects a default `reasoning_effort`. Only use it with models that accept `reasoning_effort: "none"` (`gpt-6.1-sol` does not). The field is only shown for providers that offer flavors. |
 | **Max Tokens** and chunk limits | Start with the defaults, then reduce chunk limits if the selected model has a smaller context window. |
 
 Documented examples:
 
 | Provider/tool | API URL | API key | Example model | Notes |
 |---------------|---------|---------|---------------|-------|
-| OpenRouter (existing generic setup) | `https://openrouter.ai/api` | OpenRouter API key | `openai/gpt-4o-mini` | For new setups, select the dedicated **OpenRouter** provider above, which uses OpenRouter's token-cap dialect and explicit routing policy. Existing `openai` configurations remain supported. |
+| OpenRouter (existing generic setup) | `https://openrouter.ai/api` | OpenRouter API key | `openai/gpt-4o-mini` | For new setups, select the dedicated **OpenRouter** provider above, which uses OpenRouter's token-cap dialect and explicit routing policy. Existing **OpenAI** configurations remain supported. |
 | LM Studio local server | `http://localhost:1234` | Placeholder such as `local` if authentication is disabled | Model name shown by LM Studio | Enable LM Studio's OpenAI-compatible local server before using the integration. |
 | vLLM OpenAI-compatible server | `http://localhost:8000` | The key configured for the server, or a placeholder if auth is disabled | Served model name, for example `meta-llama/Llama-3.1-8B-Instruct` | Ensure the vLLM server exposes `/v1/chat/completions` from this base URL. |
 
@@ -190,8 +173,10 @@ Troubleshooting:
 - **401 or 403**: Check that the **API Key** is present, valid, and accepted as a Bearer token by the provider.
 - **Model not found**: Copy the exact model identifier from the provider's model list.
 - **Empty or malformed responses**: The provider may not return the expected OpenAI chat completions response format for that model.
-- **Context length or token errors**: Reduce **Max Diff Chars/Chunk**, **Max Diff Chunks**, or **Max Tokens**, or choose a model with a larger context window.
+- **Context length or token errors**: Reduce **Max Tokens** on the integration or **Max diff chars per chunk** / **Max diff chunks** on the review workflow, or choose a model with a larger context window.
 - **400 "Function tools with reasoning_effort are not supported"**: Your gateway injects a default `reasoning_effort`, which the selected model rejects when function tools are used on `/v1/chat/completions`. In the integration, set **Model Flavor** to `No reasoning effort` (sends `reasoning_effort: "none"`).
+- **400 "Unexpected reasoning effort ..."**: the model's chat template inside vLLM validates the value, and each template has its own vocabulary (Qwen templates accept `xhigh`, `medium`, `low`; others take a number or only a boolean). Correct `OPENAI_CHAT_TEMPLATE_KWARGS` (property `openai.chat-template-kwargs`) to a value the template lists, or clear it to use the server default.
+- **Reviews spend more tokens than expected on a self-hosted model**: a vLLM started with `--default-chat-template-kwargs '{"enable_thinking":true,...}'` applies that effort to every client. Set `OPENAI_CHAT_TEMPLATE_KWARGS` for the bot (e.g. `{"enable_thinking": true, "reasoning_effort": "low"}` or `{"enable_thinking": false}`); the request then carries `chat_template_kwargs` and overrides the server default for this bot only, because `--default-chat-template-kwargs` has no per-request opt-out of its own.
 
 #### Ollama
 - No API key required
@@ -212,9 +197,9 @@ Every AI integration has a **Parallel worker limit** that controls how many of i
 - **0** (default) — unlimited parallel execution. Jobs start immediately, exactly as before.
 - **1–20** — at most that many jobs run concurrently for the integration. Once the limit is reached, further jobs are **not dropped**: they stay queued and start as soon as a running job finishes.
 
-The value is validated when the integration is saved — the form and the server both accept only `0`–20. A job that is waiting for a free slot is not reported as running: its run row is created once the slot becomes available.
+The value is validated when the integration is saved — the form and the server both accept only `0`–20. A job that is waiting for a free slot is not reported as running: it appears as **Queued** on the [Workflow runs page](#workflow-runs) until it gets a slot. Its pull request run, audit events and outgoing webhooks start only once the slot becomes available.
 
-The limit is applied per AI integration, so a busy integration never holds back jobs that use a different one, and every bot's jobs are bounded by the limit of the AI integration it is configured with. It is intended for self-hosted or resource-constrained providers (for example a local vLLM or llama.cpp backend) that become unstable or slow when several reviews run against them at once. The counter lives in the running application, so in a multi-instance deployment the limit applies per instance rather than globally.
+The limit is applied per AI integration, so a busy integration never holds back jobs that use a different one, and every bot's jobs are bounded by the limit of the AI integration it is configured with. It is intended for self-hosted or resource-constrained providers (for example a local vLLM or llama.cpp backend) that become unstable or slow when several reviews run against them at once, and for rate-limited providers: with `0`, every triggered job calls the provider at once, so a burst of reviews is likely to fail with HTTP 429. The counter lives in the running application, so in a multi-instance deployment the limit applies per instance rather than globally.
 
 ### Editing an AI Integration
 
@@ -242,6 +227,7 @@ Git Integrations define connections to Git providers. Navigate to **Git Integrat
 | **GitHub** | github.com or GitHub Enterprise Server | [GitHub Setup](GITHUB_SETUP.md) |
 | **GitLab** | gitlab.com or self-managed GitLab CE/EE | [GitLab Setup](GITLAB_SETUP.md) |
 | **Bitbucket Cloud** | bitbucket.org | [Bitbucket Setup](BITBUCKET_SETUP.md) |
+| **Azure DevOps** | dev.azure.com, the legacy `*.visualstudio.com` hosts, and Azure DevOps Server (collection in the URL optional) | [Azure DevOps Setup](AZURE_DEVOPS_SETUP.md) |
 
 ### Creating a Git Integration
 
@@ -255,16 +241,23 @@ Git Integrations define connections to Git providers. Navigate to **Git Integrat
      | `gitea` | `https://gitea.example.com` | API Token |
      | `github` | `https://github.com` | Personal Access Token (PAT) |
      | `gitlab` | `https://gitlab.com` | Personal Access Token (PAT) |
-     | `bitbucket` | `https://bitbucket.org` | App Password / API Token |
+     | `bitbucket` | `https://bitbucket.org` | Atlassian account API token |
+     | `azure_devops` | `https://dev.azure.com` | Personal Access Token (PAT) |
      
     - **URL**: The Git server URL:
      - For Gitea: `https://gitea.example.com`
      - For GitHub: `https://github.com` or `https://github.yourdomain.com` (Enterprise)
      - For GitLab: `https://gitlab.com` or `https://gitlab.yourdomain.com` (self-managed)
      - For Bitbucket: `https://bitbucket.org`
+     - For Azure DevOps: `https://dev.azure.com` (Services, every organization the token can access), `https://dev.azure.com/yourorg` (Services, one organization), `https://yourorg.visualstudio.com` (legacy) or `https://tfs.yourdomain.com/tfs` (Server; appending the collection, e.g. `/tfs/DefaultCollection`, is optional and pins the integration to that one collection)
     - **Token**: Your Git API token (encrypted at rest when `APP_ENCRYPTION_KEY` is configured)
-    - **Post-review Action**: defaults to **None**. Currently GitLab can use it to approve the merge request or post a request-changes note after each bot review.
-3. Click **Save**
+    - **Post-review Action**: defaults to **None**. Currently GitLab and Azure DevOps can use it to approve the pull/merge request or post a request-changes vote or note after each bot review.
+3. Optionally click **Test connection**. It checks the values in the form without saving them: the bot asks the provider which account the token belongs to and shows its username, name and e-mail. On failure it shows the provider's answer (HTTP status and response body) or the connection error, e.g. an untrusted TLS certificate or an unknown host. Token scopes are not checked.
+    - When editing, a blank token field tests with the stored token, but only while provider and URL are unchanged; after changing either, enter the token again.
+    - Azure DevOps identifies a token per organization. If the URL names none (`https://dev.azure.com`), the test asks for an organization or collection the token can access. It is only used for the test and is not saved.
+4. Click **Save**
+
+The bot acts as the account the token belongs to. Its username is read from the provider with the token and cached for 5 minutes (`giteabot.git-user.cache-ttl`), so renaming the account on the provider is picked up without editing the integration. It is used as the mention alias (e.g. `@ai_bot`); the bot recognises itself as reviewer, assignee or author by the account's id. If the account cannot be read, webhook events are ignored and the failure is shown as the bot's **Last Error**. Saving the integration reads it right away. The username is shown in the Git integration and bot lists and on the dashboard; it is read for every integration at startup, and a dash means it has not been resolved yet.
 
 ### Provider-Specific Notes
 
@@ -299,10 +292,22 @@ Git Integrations define connections to Git providers. Navigate to **Git Integrat
 
 #### Bitbucket Cloud
 
-- Uses Basic authentication (`username:token`)
+- API calls use Bearer authentication with an Atlassian account API token; Git over HTTPS uses the fixed username `x-bitbucket-api-token-auth` with the same token.
+- Only Atlassian account API tokens are supported for now; workspace/project/repository access tokens are not.
+- The bot's identity (reviewer requests, mentions, own comments) is the account the API token belongs to, resolved via the API. Use a dedicated Atlassian account: all events created by that account are ignored
 - API endpoint is at `api.bitbucket.org/2.0`
 - Issue-based agent workflows (coding and writer) are not available
 - See [Bitbucket Setup](BITBUCKET_SETUP.md) for token creation instructions
+
+#### Azure DevOps
+
+- Uses Basic authentication with an empty username and the PAT as the password
+- Repositories are addressed as organization + `Project/Repository`, because Azure DevOps has three
+  address levels where the other providers have two
+- Webhooks are Service Hooks, which carry no body signature; the bot verifies a shared secret in an
+  `X-AiGitBot-Token` header instead
+- Work Items and Azure Pipelines (and therefore the `CI_ACTION` deployment target) are not supported
+- See [Azure DevOps Setup](AZURE_DEVOPS_SETUP.md) for PAT and Service Hook instructions
 
 ### Managing Git Integrations
 
@@ -317,7 +322,6 @@ Bots are the core entities that connect an AI provider with a Git provider. Navi
 1. Click **New Bot**
 2. Fill in the form:
    - **Name**: A unique name for the bot (e.g., "Code Reviewer")
-   - **Username**: The Git username the bot uses (e.g., "ai_bot"). This is used to detect and ignore the bot's own actions, and as the mention alias (e.g., `@ai_bot`)
    - **Bot Type**: Choose **Coding bot** for pull-request reviews and issue implementation, or **Writer bot** for technical-writing assistance on issues.
    - **System Prompt**: Select one of the prompt entries configured under **System settings → System prompts**. Use **Preview** next to the dropdown to review the code-review, issue-agent, writer-agent, and the three E2E (planner / author / runner) instructions before saving. The preview opens as an expandable panel view so long prompts can be inspected section by section.
    - **MCP Configuration** *(optional)*: Select a saved MCP configuration. Use **Details** next to the dropdown to open a read-only list of the currently selected MCP tools.
@@ -325,12 +329,192 @@ Bots are the core entities that connect an AI provider with a Git provider. Navi
    - **Workflow Configuration** *(optional)*: Select which PR workflows should run for this bot. Leave empty to inherit the auto-bootstrapped default configuration, which is **review-only**. Use **Details** next to the dropdown to inspect the selected workflows and any persisted parameters.
    - **Deployment Target** *(optional)*: Select the per-PR preview environment used by workflows that need a live deployment, such as **Full-stack QA** / E2E tests.
    - **Run workflow when PR is opened** *(optional)*: When enabled, the bot executes its configured PR workflows whenever a pull request is created or opened — even if the bot is not assigned as a reviewer. Disabled by default. Useful for mandatory-review bots that must run on every PR. See [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions) for details.
+   - **Run workflow when PR head is updated** *(optional)*: When enabled, the bot runs its configured PR workflows again whenever new commits are pushed to a pull request. Title edits, label changes and reviewer votes do not count. Disabled by default. Works on all Git providers; see [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions) for how each provider reports pushes.
    - **Branch Filter** *(optional)*: A comma-separated list of glob patterns that restricts PR workflows to specific target branches/refs. When a PR's target (base) branch does not match the list, the workflow is **not** started and no PR comment is posted — only an ignore entry is logged. **Blank or `*` ⇒ all branches and tags are allowed** (the historical default). Patterns follow [gobwas/glob](https://pkg.go.dev/github.com/gobwas/glob#Compile) syntax: `*` (any run, including `/`), `?` (single character), `[abc]` / `[a-z]` (character classes), and `{a,b}` (alternation). Use a `refs/heads/` or `refs/tags/` prefix to match full ref names (e.g. `refs/heads/develop`). Useful for branch-based workflows (e.g. git-flow) that should only run on specific target branches — e.g. `releases/*` allows only PRs into a release branch. See [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions) for details.
    - **AI Integration**: Select an AI integration from the dropdown
    - **Git Integration**: Select a Git integration from the dropdown
-   - **User Whitelist** *(optional)*: Restrict AI-spending interactions to a set of Git usernames. This is recommended for public repositories.
+   - **User Whitelist** *(optional)*: Restrict AI-spending interactions to a set of Git usernames. This is recommended for public repositories: without a whitelist, anyone who mentions the bot in a pull request conversation comment can trigger it. See [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions) for who may trigger the bot from which kind of comment.
    - **Enabled**: Whether the bot is active
 3. Click **Save**
+
+## Workflow runs
+
+The Workflow runs page (`/workflow-runs`) shows what the bot did with the AI: one entry per triggered workflow (a review, a Writer Agent run, …), each with its AI interactions (rounds) and the tool calls the model requested.
+
+### Run list
+
+Each run shows its **state** (Succeeded, Error, Running or Queued), its **workflow type**, the **bot**, what **triggered** it (the repository and a link to the pull request or issue in the Git provider), when it **started**, its **duration**, the number of **rounds**, its **tool calls** (with the number that failed) and its **tokens in / out**. Runs are sorted by start, newest first; click **Started** to reverse the order. **Rows per page** and the page links work as elsewhere in the app.
+
+<img src="screenshots/workflow-runs/run-list.png" alt="Workflow runs — filters and a run expanded to its rounds" width="700"/>
+
+A run is **Queued** while it waits for a free slot of its AI integration's [parallel worker limit](#parallel-worker-limit). It has no rounds and no duration yet; once it gets a slot it becomes Running, and its details show how long it was **queued for**. That time is not part of the run's duration. Runs that get a slot right away never show as Queued.
+
+Two warnings are shown next to the state:
+
+- **Round limit reached**: an agent loop of the run ran out of rounds while the model still wanted to call tools, so the result may be incomplete.
+- **Output truncated**: a round ended because the model hit its output token limit.
+
+Click the chevron in front of a run (or **Expand all** / **Collapse all**) to see its details: the run ID, the AI and Git integrations, the cache write/read tokens and cache hit rate, the time spent in the model and in tools, and the rounds table. Each row of the rounds table is one request to the AI provider; when the provider was unavailable and the request was retried, the retries appear as indented *attempt* rows of the same round. Failed requests are highlighted red, a request still in progress blue, and rounds with a warning yellow.
+
+<img src="screenshots/workflow-runs/run-with-failed-round.png" alt="Workflow runs — a run whose last round failed" width="700"/>
+
+<img src="screenshots/workflow-runs/run-in-progress.png" alt="Workflow runs — a run with a round still in progress" width="700"/>
+
+Times and numbers are shown in your browser's time zone and in the interface language.
+
+### Filters
+
+Filter by **Workflow run ID**, **Project**, **PR / issue number**, **Workflow type**, **Bot** and **State** (the state buttons show how many runs match the other filters). **Only runs with warnings** keeps the runs with one of the warnings above; **Only runs with failed AI calls** keeps the runs where a request to the AI provider failed and was not retried successfully, whatever the run's own state. **Started from** / **Started until** restrict the runs by their start, in your browser's time zone. All filters are part of the page's address, so a filtered list can be bookmarked or shared.
+
+### AI interaction details
+
+Click **Details** on a round to open the details of that request: when it started and how long it took (split into model and tool time), the stop reason, the run it belongs to (**Show run** opens the run list filtered to it), the token usage, and every tool call with its source (an MCP server or `built-in`), duration and result. A failed tool call shows its error; click a tool call to see its arguments. For a failed request, the error message and the stack trace are shown at the top. While a request is still waiting for the provider, its duration counts the time so far.
+
+<img src="screenshots/workflow-runs/interaction-details.png" alt="AI interaction details — tool calls with arguments and a failed call" width="700"/>
+
+<img src="screenshots/workflow-runs/interaction-details-failed.png" alt="AI interaction details — a failed request with its error and stack trace" width="700"/>
+
+**Raw request / response** opens the raw JSON request sent to the AI provider and the raw JSON response received back. This is useful for debugging provider-specific behavior, token accounting discrepancies, or unexpected completions. The payloads are loaded only when you open them, so the page stays fast however large they are.
+
+Raw payload capture is **disabled by default** because the payloads can be large and may contain sensitive prompt content. When disabled, the button is not shown. To enable it, set the configuration property `ai-usage.raw-payloads-enabled=true` (for example, in `application.properties`, `application.yml`, or via the `AI_USAGE_RAW_PAYLOADS_ENABLED` environment variable when running under Docker). You can also cap the stored payload size with `ai-usage.max-raw-payload-length` (default: 65535). Set it to `0` to store payloads in full, for example to inspect the complete conversation of a long agent run; the database then grows with every recorded request. The modal shows **—** when a payload is not available.
+
+### Export and clearing
+
+**Export as JSON** downloads the runs matching the current filters, each with its AI interactions and tool calls (without raw payloads). **Clear all** (a confirmation dialog is shown) removes every finished run with its interactions and tool calls; runs that are still queued or running are kept.
+
+Runs recorded before this page existed (from the former usage and error logs) appear as runs of type **Legacy**, one per pull request or issue. Such a run can cover several workflows.
+
+## Reviews
+
+The Reviews page (`/reviews`) shows three things: what the [agentic review](PR_WORKFLOWS_AGENTIC_REVIEW.md) found, what reviewers said about it ([feedback](WORKFLOW_FEEDBACK.md)), and the [lessons](WORKFLOW_LESSONS.md) maintainers drew from that feedback. It reads the stored records, so it shows exactly what the `@bot feedback …` and `@bot learning …` commands show, for all bots and repositories in one place. Normal (non-agentic) reviews keep no structured record and do not appear here.
+
+The page has three tabs. Each tab has a **Bot** and a **Repository** filter. All filters are part of the page's address, so a filtered view can be bookmarked or shared. **Rows per page** and the page links work as on the [Workflow runs page](#workflow-runs). Times are shown in your browser's time zone.
+
+### Reviews tab
+
+The tab lists one row per agentic review, newest first. Each row shows:
+
+- the review's reference (`O412`), repository and pull request
+- when it was finalized, and on which head commit
+- its conclusion
+- its findings by severity (blocker / medium / low); withdrawn findings are not counted
+- how much feedback was given on it (on the review, its assessment or its findings)
+- how many lessons it was given
+- whether it was published on the pull request
+
+You can filter by **PR** number, by **State** (finalized, failed, cancelled, …) or by **With blockers**.
+
+<img src="screenshots/reviews/reviews.png" alt="Reviews — agentic reviews with findings by severity, feedback and publication" width="700"/>
+
+Click a reference to open the review. It shows the assessment, every finding with its location, explanation, impact and recommendation, and the feedback given on each finding. Review texts, feedback reasons and lesson guidance are rendered as Markdown, as on the pull request. The side panel lists:
+
+- the other reviews of the same pull request, so you can see whether a finding persisted from one review to the next
+- the lessons the review was given, each with the revision it saw
+
+**Workflow runs** opens the runs of that pull request.
+
+<img src="screenshots/reviews/review.png" alt="Review details — assessment, findings with feedback, and the other reviews of the pull request" width="700"/>
+
+### Feedback tab
+
+The tab lists every feedback record. Each record shows what it is about (a finding, the assessment or the whole review), the verdict, the reason, who gave it, and the lessons citing it. By default only the feedback in effect is listed. You can filter by:
+
+- **PR**
+- **Verdict**
+- **Not yet cited by a lesson**: corrections nobody has turned into guidance yet
+- **Include superseded and retracted**
+
+<img src="screenshots/reviews/feedback.png" alt="Feedback — verdicts and reasons with the lessons citing them" width="700"/>
+
+### Lessons tab
+
+The tab lists every lesson, newest first; pick a state to narrow the list. **Needs attention** lists the candidates waiting for a decision, and the lessons that their validation keeps out of reviews: review required, recheck due, withdrawn evidence, or conflicts. Each row shows the current guidance, where it applies, how often it was supplied to a review, and its validation.
+
+<img src="screenshots/reviews/lessons.png" alt="Lessons — current guidance, scope, usage and validation" width="700"/>
+
+Click a lesson to see:
+
+- its current guidance
+- a candidate waiting for activation
+- all revisions
+- the evidence (feedback) it is based on
+- its history
+- the reviews it was recently supplied to
+
+<img src="screenshots/reviews/lesson.png" alt="Lesson details — active guidance, a waiting candidate, revisions, evidence and history" width="700"/>
+
+<img src="screenshots/reviews/lesson_2.png" alt="Lesson details — active guidance, a waiting candidate, revisions, evidence and history" width="700"/>
+
+### Actions
+
+The page offers the same actions as the Git commands, and they change state exactly as the commands do:
+
+| Action | Where | Git command |
+|---|---|---|
+| Retract feedback | Feedback tab, **Actions** | `@bot feedback retract FB…` |
+| Propose a lesson from feedback | Feedback tab, **Actions** | `@bot learning propose FB…` |
+| Activate or reject a candidate revision | Lesson | `@bot learning activate L…@n`, `@bot learning reject L…@n` |
+| Revise a lesson | Lesson | `@bot learning revise L…` |
+| Disable a lesson | Lesson | `@bot learning disable L…` |
+
+- **Recorded as you.** Actions are recorded as `admin:<your user name>`. The lesson and feedback histories show Git accounts as `@login`, so the two are easy to tell apart. The bot's list of learning maintainers does not apply to administrators.
+- **Learning mode still applies.** When curated learning is off for the bot, lessons cannot be proposed, revised or activated; those buttons are disabled with a note. Rejecting and disabling keep working.
+- **Nothing is posted on the pull request.** The action appears only in the record's history.
+- **Feedback on a finding stays a Git action.** The reviewers of a pull request judge its findings there.
+- **Confirmation.** Retracting, activating and rejecting ask for confirmation; revising and disabling open a form. Submitting a form twice performs the action once.
+
+## Review quality
+
+The Review quality page (`/review-quality`) answers four questions about the [agentic reviews](PR_WORKFLOWS_AGENTIC_REVIEW.md) of a period: what they find, whether it gets fixed, whether the reviewers of the pull requests agree with it, and what it costs. It reads the same records as the [Reviews page](#reviews) and only reports; nothing on it changes a review, a finding or a lesson. Normal (non-agentic) reviews keep no structured record and are not counted.
+
+Every tab shares one filter bar: **Bot**, **Repository**, **Period** (last 30 days, last 12 weeks, this quarter or a custom range of up to two years), **Compare with** (the previous period of the same length, or nothing), **Severity** (all findings, blocker + medium, or blockers only) and **Bucket** (week or month) for the charts. The filters are part of the page's address, so a view can be bookmarked or shared, and switching tabs keeps them. Tables page with **Rows per page** and page links, as on the [Workflow runs page](#workflow-runs). **Metric definitions** opens the counting rules next to the figures, and hovering a figure shows how it is computed.
+
+### Counting rules
+
+- **A pull request counts once**, per Git integration, bot, repository and number, in the period of its first finalized agentic review. Finding figures use that first review, so a pull request reviewed five times weighs as much as one reviewed once.
+- **Only finalized reviews count.** Failed, cancelled and abandoned runs appear only in **Review conclusions**. Withdrawn findings never count.
+- **Feedback** counts the record in effect per reviewer and target; superseded and retracted feedback is history.
+- **Precision** = useful ÷ (useful + incorrect + irrelevant), from feedback on findings. *Needs improvement* is feedback, but neither right nor wrong.
+- **Small samples show "–".** A rate computed from fewer than `REVIEW_QUALITY_MIN_SAMPLE` items (default 10) shows "–" instead of a percentage; hovering it still shows the counts.
+- **Periods and chart buckets are in UTC**; weeks start on Monday. Individual dates and times are shown in your browser's time zone.
+
+### Tabs
+
+| Tab | What it shows |
+|---|---|
+| **Overview** | Pull requests reviewed, findings and blockers per pull request, the share of first-review findings resolved by the last review, precision and AI cost per pull request, each against the comparison period. A chart of findings per pull request by severity, per bucket (switchable to findings per 1,000 changed lines), and the conclusions of all reviews. |
+| **Per PR** | Pull requests reviewed at least twice: the findings of the first and the last review by severity, how many were **resolved** (in the first review, not matched in the last), **persisting** (matched in both) and **new** (only in the last), blockers left, and whether the pull request was merged or closed. A row is red when it was merged with a blocker left. Above the table: the median number of reviews until no blocker was left, the share of merged pull requests with blockers left, and the average open findings per review round. |
+| **Repositories** | One row per repository: pull requests, reviews, findings and blockers per pull request, the severity mix, resolved share, precision, a trend line and AI cost per pull request. Sorted by blockers per pull request. |
+| **Authors** | Off unless `REVIEW_QUALITY_AUTHOR_METRICS=true`; see below. |
+| **Categories & hot spots** | The share of findings per category with the change against the comparison period, and the directories with the most blocker and medium findings. **Directory depth** sets how many directory levels are grouped. Categories are chosen freely by the model; the page normalises case and spelling and folds a small list of aliases (for example *auth* into *security*). |
+| **Accuracy & lessons** | Precision and feedback coverage, the verdicts per bucket, and the categories in which the reviewer is most often judged incorrect or irrelevant. Where no lesson covers such a category, **propose…** opens the matching feedback on the Reviews page's Feedback tab, filtered by category and to feedback no lesson cites yet. Below: every active lesson with how often it was supplied, and the incorrect rate and findings per review in its category and paths during the 30 days before and after activation — an association, not proof. |
+| **Cost & return** | The AI cost of the period, cost per accepted blocker, and an estimate of the hours saved and the return, next to the assumptions behind the estimate. |
+
+<img src="screenshots/review-quality/overview.png" alt="Review quality — overview with KPIs, findings per reviewed PR and review conclusions" width="700"/>
+
+<img src="screenshots/review-quality/prs.png" alt="Review quality — how findings develop across repeated reviews of a pull request" width="700"/>
+
+<img src="screenshots/review-quality/accuracy.png" alt="Review quality — feedback verdicts, categories the reviewer gets wrong, and active lessons before and after activation" width="700"/>
+
+### Resolved, persisting and new
+
+When an agentic review is finalized, each of its findings is matched against the findings of the previous review of the same pull request: the same file and titles sharing at least half of their words, or the same category, nearby lines and some shared words. A finding that matches continues the earlier one; the rest are new. This is a heuristic, not proof that the same problem was meant. Reviews finalized before this was introduced are not matched, so **Resolved** shows "–" for pull requests whose reviews predate it.
+
+### Cost and return
+
+**Cost** is the token usage of agentic-review workflow runs — the reviews and the follow-up answers on the pull request. The cost of each AI call is computed when it is recorded, with the **Token prices** its AI integration has at that moment (see [Creating an AI Integration](#creating-an-ai-integration)), and stored with it. A later price change, a switch to another model or a renamed integration therefore never changes past cost; a new price applies to usage from then on. Usage recorded while its integration had no prices stays in tokens: without any priced usage the page shows tokens instead of money, and unpriced tokens are listed separately rather than counted as free. Usage recorded before this version has no price and stays in tokens.
+
+The **return** is an estimate. The **Assumptions** form on the tab sets the minutes saved per accepted blocker, medium and low finding, the minutes lost per incorrect finding, the engineering cost per hour and the currency; they apply to the whole installation. A finding counts as *accepted* when a later review no longer reports it or a reviewer marked it useful. Saving the assumptions changes only the estimate, never a measured figure.
+
+<img src="screenshots/review-quality/cost.png" alt="Review quality — AI cost, cost per accepted blocker and the estimated return with its assumptions" width="700"/>
+
+### Authors
+
+Figures per pull-request author are off by default. An administrator can enable them with `REVIEW_QUALITY_AUTHOR_METRICS=true` (see [Deployment](DEPLOYMENT.md#review-quality-optional)). The table is meant for coaching and onboarding, not for rating people: it is sorted by name, never ranked, has no combined score, and authors with fewer than `REVIEW_QUALITY_AUTHOR_MIN_PRS` reviewed pull requests (default 5) are grouped as *others*.
+
+### Data recorded from now on
+
+Some figures need data that older versions did not record: the author, title and diff size of a reviewed pull request, the link from a review to its workflow run, whether a pull request was merged or closed, and the finding matching above. There is no backfill. Where a figure depends on such data, a note under the tab shows since when it is recorded.
 
 ## Workflow Configurations
 
@@ -502,18 +686,23 @@ Configure this URL in your Git provider's webhook settings. See the provider-spe
 - **GitHub**: [GitHub Webhook Setup](GITHUB_SETUP.md#4-configure-webhooks)
 - **GitLab**: [GitLab Webhook Setup](GITLAB_SETUP.md#4-configure-webhooks)
 - **Bitbucket Cloud**: [Bitbucket Webhook Setup](BITBUCKET_SETUP.md#step-4-configure-the-webhook-in-bitbucket)
+- **Azure DevOps**: [Azure DevOps Service Hook Setup](AZURE_DEVOPS_SETUP.md#step-4-create-service-hook-subscriptions)
 
 ### Webhook Events
 
-Select the following events in your Git provider's webhook configuration:
+Select the following events in your Git provider's webhook configuration. This table lists
+what to subscribe to; what the bot then does with each event, and under which bot settings,
+is described once for all providers in
+[PR Workflows → Triggers per Git provider](PR_WORKFLOWS.md#triggers-per-git-provider).
 
-| Event | Gitea | GitHub | GitLab | Bitbucket | Description |
-|-------|-------|--------|--------|-----------|-------------|
-| Pull Request | ✅ Pull Request | ✅ Pull requests | ✅ Merge request events | ✅ PR: Created/Updated | PR/MR open/close and reviewer request events |
-| Comments | ✅ Issue Comment | ✅ Issue comments | ✅ Comments | ✅ PR: Comment created | Bot mentions in comments; Bitbucket re-review requests |
-| PR Review | ✅ Pull Request (`reviewed` action) | ✅ Pull request reviews | — | — | Review submissions |
-| PR Comment | ✅ Pull Request Comment | ✅ Pull request review comments | — | — | Inline code comments |
-| Issues | ✅ Issues | ✅ Issues | ✅ Issues events | — | Issue-based agent workflows (optional) |
+| Event | Gitea | GitHub | GitLab | Bitbucket | Azure DevOps | Description |
+|-------|-------|--------|--------|-----------|--------------|-------------|
+| Pull Request | ✅ Pull Request, Pull Request Synchronized, Pull Request Review Requested, Pull Request Assigned | ✅ Pull requests | ✅ Merge request events | ✅ PR: Created, Updated, Merged, Declined | ✅ Pull request created + Pull request updated | PR/MR opened, reopened and closed, new commits, the bot requested as reviewer or assigned |
+| Comments | ✅ Issue Comment | ✅ Issue comments | ✅ Comments | ✅ PR: Comment created | ✅ Pull request commented on | Bot mentions in PR and issue comments, slash commands, "review again" requests |
+| Inline code comments | ✅ Pull Request Comment | ✅ Pull request review comments | ✅ Comments (same trigger) | ✅ PR: Comment created (same trigger) | ✅ Pull request commented on (same subscription) | Bot mentions in comments on a line of the diff |
+| PR Review | ✅ Pull Request (`reviewed` action) | ✅ Pull request reviews | — | — | — | Review submissions |
+| Issues | ✅ Issues, Issue Assigned | ✅ Issues | ✅ Issues events | — | — | Issue-based agent workflows (optional) |
+
 
 ### Bot Statistics
 
@@ -528,9 +717,10 @@ The dashboard and bot list show per-bot statistics:
 
 Coding bots use an explicit-request review workflow:
 
-- Review pull requests only when the PR/MR is created with the bot as reviewer, the bot is added/re-requested as reviewer, or (Bitbucket) the PR author comments a request such as `@ai_bot - Review the Pull-Request again`.
-- Do not automatically re-review when new commits are pushed.
-- Respond to bot mentions in PR comments and inline review comments from the PR/MR author.
+- Review pull requests when the PR/MR is created with the bot as reviewer, when the bot is added/re-requested as reviewer or assigned to the PR/MR later, or when anyone comments an explicit request such as `@ai_bot - Review the Pull-Request again` (with a **User Whitelist**, only listed users).
+- Do not automatically re-review when new commits are pushed, unless **Run workflow when PR head is updated** is enabled.
+- Respond to bot mentions in PR comments and inline review comments from anyone. A **User Whitelist** restricts both to the listed users.
+- See [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions) for every trigger and how each Git provider reports it.
 - Start the issue implementation workflow when the bot is assigned to an issue.
 
 #### Writer bot
@@ -683,6 +873,8 @@ When `APP_ENCRYPTION_KEY` is configured, sensitive data is encrypted at rest usi
 
 The web UI is protected by Spring Security. By default it uses the database-backed username/password form (`native`). Set `giteabot.security.login-method=oauth` to use an OAuth 2.0 Authorization Code login instead. The two login methods are mutually exclusive: in OAuth mode, an unauthenticated visit to any protected UI route, including `/login`, is redirected directly to the provider; the native login form is not available. Every successfully authenticated OAuth user is an application administrator.
 
+The native login form offers a **Remember me** checkbox. Ticking it issues a persistent token stored in the `persistent_logins` table, so the browser stays signed in after the session expires or the application restarts; logged-in state is kept for 14 days by default. Logging out revokes the token. The checkbox does not exist in OAuth mode — there, the provider's own session policy applies.
+
 The API webhook endpoints (`/api/webhook/**`) remain unauthenticated to allow Git providers to send webhooks. Each bot has a unique, random webhook secret in its URL path that serves as authentication.
 
 ### Per-Bot User Whitelist (token-spend guard)
@@ -692,7 +884,7 @@ Each bot has an optional **User Whitelist** (see [Creating a Bot](#creating-a-bo
 * **Blank whitelist ⇒ everyone is allowed.** This is the historical default and remains safe for private/internal repositories where the set of repository collaborators is already trusted.
 * **Non-blank whitelist ⇒ strict allow-list.** Only the listed usernames (case-insensitive, whitespace-trimmed, newline- *or* comma-separated) may spend tokens. Every other caller is silently ignored — no PR comment is posted, but the rejection is logged at `INFO` so operators can audit blocked traffic.
 
-The whitelist is the recommended defence for bots installed on **public repositories**, where any drive-by visitor could otherwise open a PR or post an `@bot` comment and burn through your AI quota. The bot's own username does not need to be listed: events authored by the bot itself are filtered out separately by `BotWebhookService#isBotUser`.
+The whitelist is the recommended defence for bots installed on **public repositories**, where any drive-by visitor could otherwise open a PR or post an `@bot` comment and burn through your AI quota. It also decides who can direct the coding agent: without a whitelist, an `@bot` comment from anyone on a pull request the agent opened makes the agent change the code and push to that pull request's branch. The bot's own username does not need to be listed: events authored by the bot itself are filtered out separately by `WebhookEventDispatcher`, before the whitelist is consulted.
 
 ## Configuration Reference
 
@@ -706,6 +898,8 @@ The whitelist is the recommended defence for bots installed on **public reposito
 | `DATABASE_USERNAME` | `sa` | Database username |
 | `DATABASE_PASSWORD` | *(empty)* | Database password |
 | `GITEABOT_SECURITY_LOGIN_METHOD` | `native` | Web UI authentication method: `native` (database username/password) or `oauth` (OAuth 2.0 Authorization Code). |
+| `GITEABOT_SECURITY_REMEMBER_ME_VALIDITY` | `14d` | How long a **Remember me** login stays valid (Spring `Duration` syntax, e.g. `7d`, `36h`). |
+| `GITEABOT_SECURITY_REMEMBER_ME_KEY` | *(random per startup)* | Shared signing key for remember-me tokens. Set the same value on every application instance that shares one database; leave empty for a single instance. |
 
 #### OAuth login mode
 
@@ -788,7 +982,8 @@ Providers occasionally refuse a request because they are overloaded — Google a
 * **Exponential backoff with jitter.** Defaults: `10s → 20s → 40s → 60s` (±20%) for 5 attempts in total, i.e. roughly two minutes before giving up. A single wait is capped at `AI_RETRY_MAX_DELAY`.
 * **The affected PR or issue is told.** As soon as the first wait starts, the bot posts a comment naming the next attempt ("Next attempt **2 of 5** at 2026-09-18 11:14:21 UTC"). At most one such comment is posted per `AI_RETRY_NOTICE_COOLDOWN` (default 5 minutes) and run, so a long outage never floods the conversation.
 * **Giving up is reported too.** When the attempt budget is exhausted, a second comment states how many attempts ran, the backoff used, the last provider error, and that the next retry only happens when the workflow is triggered again (push an update or mention the bot).
-* **Only provider overloads are retried.** Overload wording in a response body counts only on HTTP `5xx` (`overloaded`, `high demand`, `over capacity`, `temporarily unavailable`, or Google's `"status": "UNAVAILABLE"`); a `4xx` is never retried, even when its body mentions availability — at that status the wording describes the request, the model or the account rather than the provider's capacity. A bare `unavailable` is not overload wording either, on any status. Rate limits (HTTP `429` / `RESOURCE_EXHAUSTED`), authentication failures and prompt-too-long errors are not retried — a quota refusal needs operator attention, and the other two are handled elsewhere (history compaction, error reporting). Transient network failures (read timeouts, connection resets) already have their own single retry inside the agent loop.
+* **`Retry-After` is honoured.** When a failed response (any HTTP `4xx` or `5xx` — typically a rate limit, HTTP `429`) carries a `Retry-After` header, the call is retried after the time it names instead of the backoff plan: never earlier — the jitter only lengthens the wait — so throttled calls do not all return at once. The header is read in seconds (the form all AI providers use), and the wait is capped at `AI_RETRY_MAX_DELAY`, because some providers announce waits of hours. The notices list the waits actually used.
+* **Otherwise only provider overloads are retried.** Overload wording in a response body counts only on HTTP `5xx` (`overloaded`, `high demand`, `over capacity`, `temporarily unavailable`, or Google's `"status": "UNAVAILABLE"`); a `4xx` is never retried, even when its body mentions availability — at that status the wording describes the request, the model or the account rather than the provider's capacity. A bare `unavailable` is not overload wording either, on any status. Rate limits without a `Retry-After` header (HTTP `429` / `RESOURCE_EXHAUSTED`), authentication failures and prompt-too-long errors are not retried — a quota refusal needs operator attention, and the other two are handled elsewhere (history compaction, error reporting). Transient network failures (read timeouts, connection resets) already have their own single retry inside the agent loop.
 * **Where it applies.** Every AI interaction goes through the same client, so PR reviews, agentic reviews, follow-up clarifications, unit-test generation, README sync, i18n coverage, issue coding/writer/triage and E2E test authoring all benefit without per-workflow configuration.
 
 | Variable | Default | Description |
@@ -797,6 +992,14 @@ Providers occasionally refuse a request because they are overloaded — Google a
 | `AI_RETRY_MAX_ATTEMPTS` | `5` | Total attempts per AI call, including the first one |
 | `AI_RETRY_INITIAL_DELAY` | `10s` | Wait before the second attempt |
 | `AI_RETRY_MULTIPLIER` | `2.0` | Factor applied to the wait after each further failure |
-| `AI_RETRY_MAX_DELAY` | `60s` | Upper bound for a single wait |
+| `AI_RETRY_MAX_DELAY` | `60s` | Upper bound for a single wait, including one requested by a `Retry-After` header |
 | `AI_RETRY_JITTER` | `0.2` | Relative random spread per wait (`0.2` = ±20%) |
 | `AI_RETRY_NOTICE_COOLDOWN` | `5m` | Minimum gap between two "retry scheduled" comments in one run |
+
+### Concurrency (Virtual Threads)
+
+Webhook events (reviews, comments, issue workflows), scheduled jobs and HTTP requests run on Java virtual threads. Every event starts right away instead of waiting for one of a fixed number of worker threads, so a burst of pull requests no longer queues reviews behind each other. A workflow spends most of its time waiting for the AI provider or the git host, and a waiting virtual thread does not occupy an operating-system thread.
+
+Because events are no longer queued behind a thread pool, the AI provider sees as many parallel requests as there are running workflows. To stay within a provider's rate limits, cap them per AI integration with the [Parallel worker limit](#parallel-worker-limit); jobs waiting for a free slot only hold a virtual thread.
+
+Set [`VIRTUAL_THREADS_ENABLED`](DEPLOYMENT.md#concurrency-optional) to `false` to fall back to Spring Boot's thread pools.

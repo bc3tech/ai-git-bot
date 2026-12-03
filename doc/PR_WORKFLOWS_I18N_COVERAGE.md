@@ -53,8 +53,9 @@ Coverage**.
 
 The include patterns and the baseline locale are the heart of this workflow: a
 file is in scope only if it is a locale file **and** matches one of your
-patterns. Globs support `**` (any number of path segments), `*` (within a
-segment), and `?`. Examples: `messages_*.properties`, `i18n/*.json`.
+patterns. Patterns follow the [`.gitignore` rules](GLOB_PATTERNS.md):
+`messages_*.properties` matches at any depth, `i18n/*.json` only the `i18n/`
+directory at the root, and `!` takes files out of scope again.
 
 ### What happens to the changes
 
@@ -67,7 +68,7 @@ segment), and `?`. Examples: `messages_*.properties`, `i18n/*.json`.
 ## Running it
 
 - **Automatically** on PR open / update, when enabled on the bot — following the
-  same assigned-bot triggering mechanism as the default review workflows.
+  same reviewer-request and assignment triggering as the default review workflows.
 - **On command** in a PR comment:
   - `@bot regenerate-i18n [instruction]` — re-run the workflow now. Any text
     after the command is passed to the bot as extra guidance for the generated

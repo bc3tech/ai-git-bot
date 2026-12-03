@@ -1,111 +1,59 @@
 package org.remus.giteabot.repository;
 
-import org.remus.giteabot.repository.model.RepositoryCredentials;
+import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.PostReviewAction;
+import org.remus.giteabot.repository.model.PullRequestCommit;
+import org.remus.giteabot.repository.model.PullRequestDetails;
 import org.remus.giteabot.repository.model.PullRequestHead;
+import org.remus.giteabot.repository.model.PullRequestState;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
+import org.remus.giteabot.repository.model.RepositoryUser;
 import org.remus.giteabot.repository.model.Review;
 import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewComment;
-import org.remus.giteabot.repository.model.ReviewPublicationResult;
-import org.remus.giteabot.repository.model.ReviewSnapshot;
-import org.remus.giteabot.repository.model.CommentScan;
-import org.remus.giteabot.repository.model.ThreadCapabilities;
+import org.remus.giteabot.repository.model.WorkflowDispatchRequest;
+import org.remus.giteabot.repository.model.WorkflowRunStatus;
 
-import java.net.URI;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * Provider-agnostic interface for repository operations (pull requests, reviews,
- * comments, branches, files).  Implementations exist for Gitea
- * ({@link org.remus.giteabot.gitea.GiteaApiClient}), GitHub
- * ({@link org.remus.giteabot.github.GitHubApiClient}), GitLab
- * ({@link org.remus.giteabot.gitlab.GitLabApiClient}), and Bitbucket Cloud
- * ({@link org.remus.giteabot.bitbucket.BitbucketApiClient}).
+ * Provider-agnostic interface for the REST API of a repository provider (pull requests,
+ * reviews, comments, branches, files). Implementations exist for Gitea
+ * ({@link org.remus.giteabot.repository.gitea.GiteaApiClient}), GitHub
+ * ({@link org.remus.giteabot.repository.github.GitHubApiClient}), GitLab
+ * ({@link org.remus.giteabot.repository.gitlab.GitLabApiClient}), Bitbucket Cloud
+ * ({@link org.remus.giteabot.repository.bitbucket.BitbucketApiClient}) and Azure DevOps
+ * ({@link org.remus.giteabot.repository.azuredevops.AzureDevopsApiClient}).
  * <p>
- * Each bot receives its own {@code RepositoryApiClient} instance, pre-configured
- * with the bot's credentials from the {@link org.remus.giteabot.admin.GitIntegration}
- * entity stored in the database.
+ * A client only talks to the API; it holds no Git credentials. Everything else about reaching
+ * an integration — URLs, Git remotes, transport and credentials, provider naming conventions —
+ * belongs to its {@link RepositoryPlatform}, whose {@linkplain RepositoryPlatform#getClient()
+ * client} this is. Both are built per {@link org.remus.giteabot.admin.entity.GitIntegration} by
+ * {@link org.remus.giteabot.admin.RepositoryPlatformFactory}.
  */
 public interface RepositoryApiClient {
 
-    /**
-     * Returns the credentials used by this client: API base URL, credential-free
-     * HTTP clone base URL, username, and token, plus the selected Git transport
-     * and its SSH material (private key, {@code known_hosts}) when SSH is active.
-     */
-    RepositoryCredentials getCredentials();
-
-    /** Returns the API base URL of the repository provider (e.g. {@code https://api.github.com}). */
-    default String getBaseUrl() {
-        return getCredentials().baseUrl();
-    }
+    // ---- Authenticated account ----
 
     /**
-     * Returns the credential-free HTTP clone base URL (e.g. {@code https://github.com}).
-     * This is the HTTP-transport base only; the actual Git remote for clone, fetch,
-     * and push operations is resolved per repository by {@link #getRepositoryRemote},
-     * which providers may override to select SSH.
+     * Fetches the account this client's token authenticates as. The account is the same for every
+     * owner; {@code owner} only says where to ask. Only Azure DevOps needs that: an integration on
+     * {@code https://dev.azure.com} serves many organizations, and a token scoped to some of them can
+     * only be identified inside one of those; a blank {@code owner} falls back to the organization the
+     * URL names, or throws {@link OwnerRequiredException}. Every other provider ignores {@code owner}. Callers
+     * should go through {@link RepositoryPlatform#getUser(String)}, which caches the result for a
+     * limited time.
      */
-    default String getCloneUrl() {
-        return getCredentials().cloneUrl();
-    }
-
-    /**
-     * Resolves the complete, credential-free Git remote for one repository.
-     * Providers may override this to select a repository-specific transport.
-     */
-    default String getRepositoryRemote(String owner, String repo) {
-        String cloneBaseUrl = getCloneUrl();
-        if (cloneBaseUrl == null || cloneBaseUrl.isBlank()
-                || owner == null || owner.isBlank() || repo == null || repo.isBlank()) {
-            throw new IllegalStateException("Repository remote cannot be resolved");
-        }
-        try {
-            URI base = URI.create(cloneBaseUrl);
-            if (!("http".equalsIgnoreCase(base.getScheme()) || "https".equalsIgnoreCase(base.getScheme()))
-                    || base.getHost() == null || base.getUserInfo() != null
-                    || base.getRawQuery() != null || base.getRawFragment() != null) {
-                throw new IllegalStateException("HTTP clone base URL must be credential-free");
-            }
-            cloneBaseUrl = base.getScheme().toLowerCase(Locale.ROOT)
-                    + cloneBaseUrl.substring(base.getScheme().length());
-        } catch (IllegalArgumentException e) {
-            throw new IllegalStateException("HTTP clone base URL is invalid", e);
-        }
-        while (cloneBaseUrl.endsWith("/")) {
-            cloneBaseUrl = cloneBaseUrl.substring(0, cloneBaseUrl.length() - 1);
-        }
-        return cloneBaseUrl + "/" + owner + "/" + repo + ".git";
-    }
-
-    /**
-     * Returns whether HTTP Git operations must authenticate with a pre-emptive
-     * {@code Authorization: Basic} header instead of a credential helper.
-     * Needed for providers (e.g. Azure DevOps) whose remotes reject the
-     * credential-store challenge/response flow.
-     */
-    default boolean usesGitAuthorizationHeader() {
-        return false;
-    }
-
-    /** Returns the authentication token used by this client. */
-    default String getToken() {
-        return getCredentials().token();
-    }
-
-    /**
-     * Formats a pull/merge request reference for use in comments.
-     * GitLab uses {@code !N} for merge requests, while Gitea, GitHub, and Bitbucket use {@code #N}.
-     * Override in provider-specific clients as needed.
-     */
-    default String formatPullRequestReference(Long prNumber) {
-        return "#" + prNumber;
-    }
+    RepositoryUser getAuthenticatedUser(String owner);
 
     // ---- Pull request operations ----
 
+    /**
+     * Returns the unified diff of a pull request, or {@code null} when it could not be
+     * determined.
+     */
     String getPullRequestDiff(String owner, String repo, Long pullNumber);
 
     void postReviewComment(String owner, String repo, Long pullNumber, String body);
@@ -168,8 +116,42 @@ public interface RepositoryApiClient {
      * <p>
      * Providers like GitHub and Gitea can often reuse the same underlying endpoint as issue comments,
      * while GitLab requires a merge-request-specific endpoint.
+     *
+     * @return the provider-specific ID addressing the new comment (e.g. a numeric ID, or a
+     *         thread/comment pair on Azure DevOps) for {@link #updatePullRequestComment}, or
+     *         {@code null} if the response has no usable ID; callers that only need to publish a
+     *         comment can ignore the return value
      */
-    void postPullRequestComment(String owner, String repo, Long pullNumber, String body);
+    CommentId postPullRequestComment(String owner, String repo, Long pullNumber, String body);
+
+    /**
+     * Updates a top-level PR comment owned by the authenticated account.
+     *
+     * @param commentId an ID returned by this client's {@link #postPullRequestComment}
+     */
+    default void updatePullRequestComment(String owner, String repo, Long pullNumber, CommentId commentId, String body) {
+        throw new UnsupportedOperationException("Updating PR comments is not supported");
+    }
+
+    /** Returns the positive integral ID from a comment response, or {@code null} if unavailable. */
+    static CommentId.NumericCommentId commentId(Map<?, ?> response) {
+        Long id = positiveIntegral(response == null ? null : response.get("id"));
+        return id == null ? null : CommentId.NumericCommentId.of(id);
+    }
+
+    /**
+     * Returns {@code value} as a positive number when a JSON response decoded it as an
+     * {@link Integer} or {@link Long}; {@code null} for anything else (absent, fractional,
+     * textual, zero or negative).
+     */
+    static Long positiveIntegral(Object value) {
+        long number = switch (value) {
+            case Integer i -> i;
+            case Long l -> l;
+            case null, default -> 0L;
+        };
+        return number > 0 ? number : null;
+    }
 
     /** Posts a PR-level comment and returns its provider remote ID when available. */
     default Optional<String> postPullRequestCommentReturningId(String owner, String repo,
@@ -264,7 +246,7 @@ public interface RepositoryApiClient {
         return List.of();
     }
 
-    void addReaction(String owner, String repo, Long commentId, String reaction);
+    void addReaction(String owner, String repo, CommentId commentId, String reaction);
 
     /**
      * Removes a reaction from a comment. Providers without support may keep the default no-op.
@@ -303,11 +285,15 @@ public interface RepositoryApiClient {
                                                      Long pullNumber, Long reviewId);
 
     /**
-     * Returns the list of commits in a pull request.
-     * Each map contains at minimum "message" (commit message) and "sha" keys.
+     * Returns the commits of a pull request in the order the provider reports them.
      * Default implementation returns an empty list.
+     *
+     * @return the commits; never {@code null}, empty when the pull request has no
+     *         commits or the provider does not support this lookup. Individual
+     *         {@link PullRequestCommit#sha()} / {@link PullRequestCommit#message()}
+     *         values may be {@code null}.
      */
-    default List<Map<String, Object>> getPullRequestCommits(String owner, String repo, Long pullNumber) {
+    default List<PullRequestCommit> getPullRequestCommits(String owner, String repo, Long pullNumber) {
         return List.of();
     }
 
@@ -341,24 +327,43 @@ public interface RepositoryApiClient {
     }
 
     /**
-     * Fetches the full pull-request payload (head / base refs, SHAs, title, …)
-     * from the provider. Used to "hydrate" webhook payloads that lack the
-     * pull-request object — most notably GitHub {@code issue_comment} events
-     * which carry only the issue, not the PR.
+     * Fetches the pull-request title, body, state and head / base ref and SHA from the provider.
+     * Used to "hydrate" webhook payloads that lack the pull-request object —
+     * most notably GitHub {@code issue_comment} events which carry only the
+     * issue, not the PR.
+     *
+     * @return the details, or empty when the provider does not support this lookup
      */
-    default Map<String, Object> getPullRequestDetails(String owner, String repo, Long pullNumber) {
-        return Map.of();
+    default Optional<PullRequestDetails> getPullRequestDetails(String owner, String repo, Long pullNumber) {
+        return Optional.empty();
     }
 
     /**
-     * Re-fetches whether a PR is open for workflow writes. The default understands
-     * GitHub/Gitea details; other providers override it. Missing state denies
+     * Fetches the current PR head SHA, or {@code null} if it cannot be determined.
+     * Providers may override this to avoid fetching unrelated PR details.
+     */
+    default String getPullRequestHeadSha(String owner, String repo, Long pullNumber) {
+        return getPullRequestDetails(owner, repo, pullNumber).map(PullRequestDetails::headSha).orElse(null);
+    }
+
+    /**
+     * Returns the reported commit SHA. Providers that abbreviate IDs resolve them in the named
+     * repository, returning {@code null} if they cannot confirm the full ID.
+     */
+    default String resolveCommitSha(String repositoryFullName, String sha) {
+        return sha;
+    }
+
+    /**
+     * Re-fetches whether a PR is open for workflow writes. The default relies on the
+     * state mapped by {@link #getPullRequestDetails}; other providers override it. Missing state denies
      * writes, and API failures propagate to the workflow.
      */
     default boolean isPullRequestOpen(String owner, String repo, Long pullNumber) {
-        Map<String, Object> details = getPullRequestDetails(owner, repo, pullNumber);
-        return details != null && "open".equals(details.get("state"))
-                && Boolean.FALSE.equals(details.get("merged"));
+        return getPullRequestDetails(owner, repo, pullNumber)
+                .map(PullRequestDetails::state)
+                .filter(PullRequestState.OPEN::equals)
+                .isPresent();
     }
 
     /**
@@ -381,11 +386,31 @@ public interface RepositoryApiClient {
                 "Authoritative pull-request head resolution is not supported by this provider");
     }
 
+    /**
+     * Returns the ref under which the <em>target</em> repository publishes a pull
+     * request's head commit. Gitea and GitHub use {@code refs/pull/<n>/head};
+     * GitLab keeps the same commit under {@code refs/merge-requests/<n>/head}.
+     * Providers that publish no such ref (Bitbucket Cloud, Azure DevOps) keep the
+     * default — it is only a fallback and fails on its own terms there.
+     */
+    default String getPullRequestHeadRef(Long pullNumber) {
+        return "refs/pull/" + pullNumber + "/head";
+    }
+
     // ---- Repository operations ----
 
     String getDefaultBranch(String owner, String repo);
 
-    List<Map<String, Object>> getRepositoryTree(String owner, String repo, String ref);
+    /**
+     * Returns the recursive tree of {@code repo} at {@code ref}: files, directories
+     * and other entries such as submodules (see {@link RepositoryTreeEntry.Type}).
+     * Providers with paginated listings may return only the first page, so large
+     * repositories can be truncated.
+     *
+     * @return the tree entries; never {@code null}, empty when the provider returns
+     *         no tree
+     */
+    List<RepositoryTreeEntry> getRepositoryTree(String owner, String repo, String ref);
 
     String getFileContent(String owner, String repo, String path, String ref);
 

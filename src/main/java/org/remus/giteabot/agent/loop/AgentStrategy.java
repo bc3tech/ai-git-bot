@@ -1,9 +1,7 @@
 package org.remus.giteabot.agent.loop;
 
-import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 
 import java.util.List;
 
@@ -56,6 +54,30 @@ public interface AgentStrategy {
                                   List<ToolDescriptor> tools, AgentBudget budget,
                                   AiClient client, boolean aggressive) {
         return currentMessage;
+    }
+
+    /**
+     * Optional user reminder appended to conversation history before a model call.
+     * The remaining loop count includes that upcoming call; strategies may also
+     * consider their own budget for the resolved tooling mode. Once added, the
+     * hook is no longer called and the reminder is restored before requests if
+     * compaction removes it. {@code null} adds nothing.
+     */
+    default String roundBudgetReminder(int remainingRounds, ToolingMode mode) {
+        return null;
+    }
+
+    /**
+     * Reference context the whole run must keep, such as the learned guidance of an agentic review.
+     *
+     * <p>The strategy delivers it inside its initial user message. Whenever compaction has dropped
+     * every message carrying it, the loop puts it back — once — at the start of the in-flight
+     * history, so the context is neither lost nor duplicated and still counts toward the prompt
+     * budget. The restored copy is never written to a persisted session, so a later run
+     * reconstructs its own context instead of accumulating stale text. {@code null} pins nothing.</p>
+     */
+    default String pinnedContext() {
+        return null;
     }
 
     /**

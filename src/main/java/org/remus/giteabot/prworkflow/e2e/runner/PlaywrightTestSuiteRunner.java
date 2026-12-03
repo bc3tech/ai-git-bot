@@ -3,32 +3,38 @@ package org.remus.giteabot.prworkflow.e2e.runner;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.e2e.E2eTestFramework;
-import org.remus.giteabot.prworkflow.e2e.PrTestCase;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.WorkflowToolSurface;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
 import org.remus.giteabot.prworkflow.e2e.PrTestCaseRepository;
-import org.remus.giteabot.prworkflow.e2e.PrTestCaseStatus;
-import org.remus.giteabot.prworkflow.e2e.PrTestSuite;
 import org.remus.giteabot.prworkflow.e2e.agents.TestAuthorAgent;
 import org.remus.giteabot.prworkflow.e2e.agents.TestPlan;
 import org.remus.giteabot.prworkflow.e2e.agents.TestPlanParser;
 import org.remus.giteabot.prworkflow.e2e.agents.TestPlannerAgent;
 import org.remus.giteabot.prworkflow.e2e.agents.TestRunnerAgent;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestCase;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestSuite;
+import org.remus.giteabot.prworkflow.e2e.model.E2eTestFramework;
+import org.remus.giteabot.prworkflow.e2e.model.PrTestCaseStatus;
 import org.remus.giteabot.prworkflow.e2e.tools.PrWorkflowToolContext;
 import org.remus.giteabot.prworkflow.e2e.tools.PrWorkflowToolExecutor;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
+import org.remus.giteabot.util.TextSupport;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * M4 wave 2 LLM-driven {@link TestSuiteRunner} for
@@ -54,16 +60,30 @@ import java.util.Map;
 public class PlaywrightTestSuiteRunner implements TestSuiteRunner {
 
     private final AiClientFactory aiClientFactory;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final TestPlannerAgent plannerAgent;
     private final TestAuthorAgent authorAgent;
     private final TestRunnerAgent runnerAgent;
     private final PrTestCaseRepository caseRepository;
     private final PrWorkflowToolExecutor toolExecutor;
+    /** Builds each e2e agent run's tool surface (own tools + the read-only catalogue tools). */
+    private final WorkflowToolSurfaceFactory surfaceFactory;
 
     @Override
     public E2eTestFramework framework() {
         return E2eTestFramework.PLAYWRIGHT;
+    }
+
+    /**
+     * The tool surface both e2e agents share: their own workflow tools plus the read-only catalogue
+     * tools and {@code execute-code}, resolved from the bot's tool configuration.
+     */
+    private WorkflowToolSurface workflowSurface(TestSuiteRequest request, Bot bot,
+                                                RepositoryApiClient apiClient, OwnerRepoPr addr) {
+        Set<String> workflowTools = new LinkedHashSet<>(TestAuthorAgent.WORKFLOW_TOOLS);
+        workflowTools.addAll(TestRunnerAgent.WORKFLOW_TOOLS);
+        return surfaceFactory.create(bot, apiClient, workflowTools,
+                addr.owner(), addr.repo(), addr.prNumber(), Workspace.unmanaged(request.workspace()));
     }
 
     @Override
@@ -77,7 +97,7 @@ public class PlaywrightTestSuiteRunner implements TestSuiteRunner {
         RepositoryApiClient apiClient;
         try {
             aiClient = aiClientFactory.getClient(bot.getAiIntegration());
-            apiClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
+            apiClient = repositoryPlatformFactory.getApiClient(bot.getGitIntegration());
         } catch (RuntimeException e) {
             log.warn("PlaywrightTestSuiteRunner: client factory threw {}: {}",
                     e.getClass().getSimpleName(), e.getMessage(), e);
@@ -132,7 +152,8 @@ public class PlaywrightTestSuiteRunner implements TestSuiteRunner {
                 addr.owner(), addr.repo(), addr.prNumber(),
                 apiClient);
 
-        TestAuthorAgent.Result authorResult = authorAgent.write(aiClient, toolContext, plan, systemPrompt);
+        WorkflowToolSurface surface = workflowSurface(request, bot, apiClient, addr);
+        TestAuthorAgent.Result authorResult = authorAgent.write(aiClient, surface, toolContext, plan, systemPrompt);
         if (!authorResult.wroteAnything()) {
             return TestSuiteOutcome.error(
                     "TestAuthorAgent wrote zero files (budgetExhausted="
@@ -140,7 +161,7 @@ public class PlaywrightTestSuiteRunner implements TestSuiteRunner {
         }
 
         int effectiveRetries = effectiveRetries(plan, request.maxRetries());
-        TestRunnerAgent.Result runResult = runnerAgent.execute(aiClient, toolContext, plan, effectiveRetries, systemPrompt);
+        TestRunnerAgent.Result runResult = runnerAgent.execute(aiClient, surface, toolContext, plan, effectiveRetries, systemPrompt);
 
         // Aggregate per-case outcomes from the database — those are the source of truth.
         List<PrTestCase> cases = caseRepository.findBySuiteOrderByIdAsc(request.suite());
@@ -258,17 +279,12 @@ public class PlaywrightTestSuiteRunner implements TestSuiteRunner {
         if (attempted == 0) {
             return TestSuiteOutcome.error(
                     "rerun: pr-test-run finished but no PrTestCase status was updated — "
-                            + "tool output: " + abbreviate(toolResult, 400));
+                            + "tool output: " + TextSupport.abbreviate(TextSupport.nullToEmpty(toolResult), 400));
         }
         if (failed == 0) {
             return TestSuiteOutcome.passed(attempted + "/" + cases.size() + " passed (rerun)", attempted);
         }
         return TestSuiteOutcome.failed(failed + "/" + attempted + " failed (rerun)", attempted, failed);
-    }
-
-    private static String abbreviate(String s, int max) {
-        if (s == null) return "";
-        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
     private static int effectiveRetries(TestPlan plan, int workflowDefault) {        Integer fromPlan = plan.maxRetries();

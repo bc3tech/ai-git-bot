@@ -2,13 +2,15 @@ package org.remus.giteabot.agent.loop;
 
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.agent.session.AgentSessionService;
-import org.remus.giteabot.agent.session.PendingMessage;
+import org.remus.giteabot.agent.session.model.PendingMessage;
 import org.remus.giteabot.agent.shared.AgentMetricsHolder;
 import org.remus.giteabot.ai.AiAuditContext;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.ToolDescriptor;
+import org.remus.giteabot.util.Throwables;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
 
@@ -75,6 +77,10 @@ public final class AgentLoop {
         List<PendingMessage> pending = new ArrayList<>();
         pending.add(new PendingMessage("user", initialUserMessage));
         String currentMessage = initialUserMessage;
+        AiMessage closingReminder = null;
+        String pinned = strategy.pinnedContext();
+        AiMessage pinnedMessage = pinned == null || pinned.isBlank() ? null
+                : AiMessage.builder().role("user").content(pinned).build();
 
         ToolingMode resolvedMode = resolveMode(strategy);
         ctx.setToolingMode(resolvedMode);
@@ -86,6 +92,10 @@ public final class AgentLoop {
                 ctx.issueNumber(), providerTag, resolvedMode, tools.size());
 
         for (int round = 1; round <= budget.maxRounds(); round++) {
+            if (ctx.progressConsumer() != null) {
+                ctx.progressConsumer().accept(new AgentRunContext.ProgressUpdate(
+                        round, "Waiting for model", 0));
+            }
             // The closing rounds keep their descriptors: empty the list and every client
             // falls back to its plain-text message shape, which cannot carry the tool
             // exchanges those rounds replay (see the writer's wrap-up round).
@@ -95,13 +105,22 @@ public final class AgentLoop {
 
             AgentMetricsHolder.recordToolCallMode(modeTag(resolvedMode), providerTag);
 
+            if (closingReminder == null) {
+                String reminder = strategy.roundBudgetReminder(budget.maxRounds() - round + 1, resolvedMode);
+                if (reminder != null && !reminder.isBlank()) {
+                    closingReminder = AiMessage.builder().role("user").content(reminder).build();
+                    pending.add(new PendingMessage("user", reminder));
+                }
+            }
+            if (closingReminder != null && !history.contains(closingReminder)) {
+                history.add(closingReminder);
+            }
+            restorePinned(history, currentMessage, pinnedMessage);
             long started = System.nanoTime();
             ChatTurn turn;
             try {
-                PreparedTurn prepared = callAiWithRetry(ctx, history, currentMessage, tools,
-                        systemPrompt, round, strategy, prepareRequests);
-                turn = prepared.turn();
-                currentMessage = prepared.currentMessage();
+                turn = callAiWithRetry(history, currentMessage, tools, systemPrompt, round, closingReminder,
+                        pinnedMessage);
             } finally {
                 AgentMetricsHolder.recordLatency(modeTag(resolvedMode), providerTag,
                         Duration.ofNanos(System.nanoTime() - started));
@@ -195,8 +214,8 @@ public final class AgentLoop {
             if (ctx.auditToolCallConsumer() != null
                     && decision instanceof StepDecision.ContinueWithToolResults(
                             List<StepDecision.ToolCallResult> results, String follow)) {
-                Long inTokens = turn.inputTokens() > 0 ? turn.inputTokens() : null;
-                Long outTokens = turn.outputTokens() > 0 ? turn.outputTokens() : null;
+                Long inTokens = turn.inputTokensReported() ? turn.inputTokens() : null;
+                Long outTokens = turn.outputTokensReported() ? turn.outputTokens() : null;
                 var toolCalls = turn.toolCalls();
                 for (int i = 0; i < Math.min(results.size(), toolCalls.size()); i++) {
                     var tc = toolCalls.get(i);
@@ -214,9 +233,21 @@ public final class AgentLoop {
                             round));
                 }
             }
-            if (decision instanceof StepDecision.Finish(LoopOutcome outcome)) {
-                log.debug("AgentLoop round {}/{} for issue #{}: strategy decided FINISH",
-                        round, budget.maxRounds(), ctx.issueNumber());
+            if (decision instanceof StepDecision.Finish(
+                    LoopOutcome outcome, List<StepDecision.ToolCallResult> executedCalls
+            )) {
+                log.debug("AgentLoop round {}/{} for issue #{}: strategy decided FINISH ({} executed call(s))",
+                        round, budget.maxRounds(), ctx.issueNumber(), executedCalls.size());
+                // The terminal round may have run tools before deciding to stop. Its results
+                // belong to the assistant turn already buffered above, and the session only
+                // keeps the pair when they are flushed in the same batch — a turn whose ids
+                // stay unanswered is replayed as prose, which is how a follow-up run ends up
+                // repeating an edit whose outcome the previous run never recorded.
+                for (StepDecision.ToolCallResult result : executedCalls) {
+                    pending.add(new PendingMessage("tool",
+                            "[" + result.toolCallId() + "] " + result.resultText(),
+                            new PendingMessage.ToolPayload(null, result.toolCallId())));
+                }
                 flushRound(ctx, pending);
                 return outcome;
             }
@@ -266,6 +297,7 @@ public final class AgentLoop {
 
         log.warn("AgentLoop exhausted {} rounds without final decision (issue #{})",
                 budget.maxRounds(), ctx.issueNumber());
+        AiAuditContext.markRoundLimitReached();
         return strategy.onBudgetExhausted(ctx);
     }
 
@@ -299,6 +331,27 @@ public final class AgentLoop {
                 ctx.session().getTotalInputTokens(),
                 ctx.session().getTotalOutputTokens());
         pending.clear();
+    }
+
+    /**
+     * Puts the strategy's pinned context back at the start of the history when no message of this
+     * request carries it any more — compaction dropped the message that delivered it. Checking the
+     * request as a whole (history and the pending user message) is what keeps it to one copy.
+     */
+    static void restorePinned(List<AiMessage> history, String currentMessage, AiMessage pinnedMessage) {
+        if (pinnedMessage == null) {
+            return;
+        }
+        String pinned = pinnedMessage.getContent();
+        if (currentMessage != null && currentMessage.contains(pinned)) {
+            return;
+        }
+        for (AiMessage message : history) {
+            if (message.getContent() != null && message.getContent().contains(pinned)) {
+                return;
+            }
+        }
+        history.addFirst(pinnedMessage);
     }
 
     private ToolingMode resolveMode(AgentStrategy strategy) {
@@ -357,7 +410,7 @@ public final class AgentLoop {
      * connection aborted) and streaming transport failures wrapped in
      * {@link ResourceAccessException} (read timeout, mid-stream connection
      * drop, malformed stream line — see {@link
-     * org.remus.giteabot.ai.StreamingLineReader}).
+     * org.remus.giteabot.ai.StreamingLineReader}), and HTTP 408 request timeouts.
      *
      * <p>All other failures, and any failure on the second attempt, are
      * re-thrown to the caller.</p>
@@ -368,9 +421,9 @@ public final class AgentLoop {
      * @return the successful turn and the prepared current message it used
      * @throws RuntimeException if the failure is not retryable or the retry fails
      */
-    private PreparedTurn callAiWithRetry(AgentRunContext ctx, List<AiMessage> history, String currentMessage,
-                                         List<ToolDescriptor> tools, String systemPrompt, int round,
-                                         AgentStrategy strategy, boolean prepareRequests) {
+    private ChatTurn callAiWithRetry(List<AiMessage> history, String currentMessage,
+                                     List<ToolDescriptor> tools, String systemPrompt, int round,
+                                     AiMessage closingReminder, AiMessage pinnedMessage) {
         int maxAttempts = 2;
         boolean aggressive = false;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -380,12 +433,15 @@ public final class AgentLoop {
                         systemPrompt, tools, budget, aiClient, aggressive);
             }
             try {
-                AiAuditContext.setRound(round);
-                ChatTurn turn = aiClient.chatWithTools(history, currentMessage, tools, systemPrompt,
+                if (attempt > 1) {
+                    // A retry repeats the round's AI call; the audit log keeps its round number.
+                    AiAuditContext.markRetry();
+                }
+                return aiClient.chatWithTools(history, currentMessage, tools, systemPrompt,
                         null, budget.maxTokensPerCall());
-                return new PreparedTurn(turn, currentMessage);
             } catch (RuntimeException e) {
                 boolean promptTooLong = e instanceof HttpClientErrorException clientError
+                        && clientError.getStatusCode().value() != HttpStatus.REQUEST_TIMEOUT.value()
                         && aiClient.isPromptTooLongError(clientError);
                 boolean transientNetworkFailure = isTransientNetworkFailure(e);
 
@@ -398,26 +454,23 @@ public final class AgentLoop {
                     log.warn("AgentLoop: AI call failed with prompt-too-long error on attempt {}/{}. "
                             + "Preparing a smaller request and retrying. Error: {}",
                             attempt, maxAttempts, e.getMessage());
-                    if (prepareRequests) {
-                        aggressive = true;
-                    } else {
-                        // Generic compaction keeps only the last two exchange units.
-                        compactor.compactAggressively(history);
+                    // Aggressive compaction: keep only the last 2 compaction units
+                    compactor.compactAggressively(history);
+                    if (closingReminder != null && !history.contains(closingReminder)) {
+                        history.add(closingReminder);
                     }
+                    restorePinned(history, currentMessage, pinnedMessage);
                 } else {
                     log.warn("AgentLoop: AI call failed with a transient network error on attempt {}/{}. "
                             + "Retrying without changing history. Error: {}",
                             attempt, maxAttempts, e.getMessage());
                 }
-            } finally {
-                AiAuditContext.clearRound();
             }
         }
         // Unreachable, but keeps the compiler happy
         throw new IllegalStateException("callAiWithRetry: exceeded max retries");
     }
 
-    private record PreparedTurn(ChatTurn turn, String currentMessage) {}
 
     private static void observeTurn(AgentRunContext ctx, AgentRunContext.RoundObservation observation) {
         if (ctx.roundObserver() == null) {
@@ -453,40 +506,30 @@ public final class AgentLoop {
     }
 
     static boolean isTransientNetworkFailure(Throwable error) {
-        Throwable current = error;
-        while (current != null) {
-            // Streaming transport failures surface as ResourceAccessException
-            // (read timeout / mid-stream drop / malformed line — see
-            // StreamingLineReader); a retry is the intended recovery, so treat
-            // the whole family as transient rather than matching the message.
-            switch (current) {
-                case ResourceAccessException resourceAccessException -> {
-                    return true;
-                }
-                case SocketTimeoutException socketTimeoutException -> {
-                    return true;
-                }
-                case SocketException socketException -> {
-                    String message = current.getMessage();
-                    if (message != null) {
-                        String normalized = message.toLowerCase(Locale.ROOT);
-                        if (normalized.contains("broken pipe")
-                                || normalized.contains("connection reset")
-                                || normalized.contains("connection aborted")) {
-                            return true;
-                        }
-                    }
-                }
-                default -> {
-                }
-            }
+        return Throwables.hasCause(error, AgentLoop::isTransientNetworkCause);
+    }
 
-            Throwable cause = current.getCause();
-            if (cause == current) {
-                break;
+    private static boolean isTransientNetworkCause(Throwable cause) {
+        // Streaming transport failures surface as ResourceAccessException
+        // (read timeout / mid-stream drop / malformed line — see
+        // StreamingLineReader); a retry is the intended recovery, so treat
+        // the whole family as transient rather than matching the message.
+        return switch (cause) {
+            case HttpClientErrorException clientError ->
+                    clientError.getStatusCode().value() == HttpStatus.REQUEST_TIMEOUT.value();
+            case ResourceAccessException resourceAccessException -> true;
+            case SocketTimeoutException socketTimeoutException -> true;
+            case SocketException socketException -> {
+                String message = socketException.getMessage();
+                if (message == null) {
+                    yield false;
+                }
+                String normalized = message.toLowerCase(Locale.ROOT);
+                yield normalized.contains("broken pipe")
+                        || normalized.contains("connection reset")
+                        || normalized.contains("connection aborted");
             }
-            current = cause;
-        }
-        return false;
+            default -> false;
+        };
     }
 }

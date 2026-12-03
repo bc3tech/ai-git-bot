@@ -1,26 +1,32 @@
 package org.remus.giteabot.prworkflow.readmesync;
 
+import org.remus.giteabot.util.GlobSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.remus.giteabot.admin.Bot;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.agent.validation.WorkspaceService;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.prworkflow.WorkflowCancelledException;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.repository.model.RepositoryCredentials;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.repository.model.HttpCredentials;
+import org.remus.giteabot.repository.model.PullRequestDetails;
+import org.remus.giteabot.repository.model.PullRequestState;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -58,16 +64,23 @@ class ReadmeSyncWritebackTest {
         git(seed, "push", "origin", "feature/docs");
 
         client = mock(RepositoryApiClient.class, CALLS_REAL_METHODS);
-        doReturn(remote.toString()).when(client).getRepositoryRemote("acme", "repo");
-        when(client.getCredentials()).thenReturn(RepositoryCredentials.of("", remote.toString(), ""));
+        String remoteUrl = remote.toString();
+        RepositoryPlatform platform = new RepositoryPlatform(remoteUrl, remoteUrl,
+                new HttpCredentials(null, ""), null, client, TestPlatforms.USER_TTL) {
+            @Override
+            public String getRepositoryRemote(String owner, String repo) {
+                return remoteUrl;
+            }
+        };
+        doReturn(TestPlatforms.USER).when(client).getAuthenticatedUser("acme");
         when(client.getPullRequestDiff("acme", "repo", 42L)).thenReturn("diff --git a/x b/x\n+changed");
         when(client.getPullRequestDetails("acme", "repo", 42L))
-                .thenReturn(Map.of("state", "open", "merged", false));
+                .thenReturn(Optional.of(details(PullRequestState.OPEN)));
         doReturn(43L).when(client).createPullRequest(eq("acme"), eq("repo"), anyString(), anyString(), anyString(),
                 eq("feature/docs"));
         ReadmeSyncAgent agent = mock(ReadmeSyncAgent.class);
-        when(agent.write(any(), any(), anyString(), any(), anyInt())).thenAnswer(invocation -> {
-            ReadmeSyncToolContext context = invocation.getArgument(1);
+        when(agent.write(any(), any(), any(), anyString(), any(), anyInt())).thenAnswer(invocation -> {
+            ReadmeSyncToolContext context = invocation.getArgument(2);
             checkout.set(context.workspace());
             Files.writeString(context.workspace().resolve("README.md"), generatedText);
             Files.writeString(context.workspace().resolve("new.md"), "new documentation\n");
@@ -77,8 +90,9 @@ class ReadmeSyncWritebackTest {
             context.recordDeleted("obsolete.md");
             return new ReadmeSyncAgent.Result(3, "done", false);
         });
-        service = new ReadmeSyncService(client, mock(AiClient.class), new SystemPrompt(),
-                new WorkspaceService(root.resolve("workspaces").toString()), agent);
+        service = new ReadmeSyncService(platform, mock(AiClient.class), new SystemPrompt(),
+                new WorkspaceService(root.resolve("workspaces").toString(), 60), agent,
+                mock(WorkflowToolSurfaceFactory.class));
     }
 
     @ParameterizedTest
@@ -88,7 +102,7 @@ class ReadmeSyncWritebackTest {
         when(client.getPullRequestDetails("acme", "repo", 42L)).thenAnswer(invocation -> {
             assertThat(git(checkout.get(), "log", "-1", "--format=%s")).startsWith("docs: sync");
             git(remote, "update-ref", "-d", "refs/heads/feature/docs");
-            return Map.of("state", "closed", "merged", true);
+            return Optional.of(details(PullRequestState.MERGED));
         });
 
         ReadmeSyncService.Result result = service.run(request(mode));
@@ -122,7 +136,7 @@ class ReadmeSyncWritebackTest {
     @Test
     void largeDiff_hasExplicitTruncationNoticeAndFitsOneComment() throws Exception {
         generatedText = "完整文档\n".repeat(100_000);
-        when(client.getPullRequestDetails("acme", "repo", 42L)).thenReturn(Map.of());
+        when(client.getPullRequestDetails("acme", "repo", 42L)).thenReturn(Optional.empty());
 
         ReadmeSyncService.Result result = service.run(request(SuiteLifecycleMode.COMMIT_TO_PR));
 
@@ -150,7 +164,7 @@ class ReadmeSyncWritebackTest {
     @Test
     void offerClosedAfterPush_doesNotCreateFollowUpAndCommentsWithDiff() throws Exception {
         when(client.getPullRequestDetails("acme", "repo", 42L))
-                .thenReturn(Map.of("state", "open", "merged", false), Map.of("state", "closed", "merged", true));
+                .thenReturn(Optional.of(details(PullRequestState.OPEN)), Optional.of(details(PullRequestState.MERGED)));
 
         ReadmeSyncService.Result result = service.run(request(SuiteLifecycleMode.OFFER_AS_PR));
 
@@ -164,7 +178,7 @@ class ReadmeSyncWritebackTest {
     void cancelledDuringStateLookup_stopsPush() throws Exception {
         when(client.getPullRequestDetails("acme", "repo", 42L)).thenAnswer(invocation -> {
             cancelled.set(true);
-            return Map.of("state", "open", "merged", false);
+            return Optional.of(details(PullRequestState.OPEN));
         });
 
         assertThatThrownBy(() -> service.run(request(SuiteLifecycleMode.COMMIT_TO_PR)))
@@ -204,7 +218,11 @@ class ReadmeSyncWritebackTest {
         pr.setHead(head);
         payload.setPullRequest(pr);
         return new ReadmeSyncService.Request(new PrWorkflowContext(new Bot(), payload, 7L,
-                (label, message) -> { }, cancelled::get), List.of("*.md"), 12, mode, null);
+                (label, message) -> { }, cancelled::get), GlobSet.of(List.of("*.md")), 12, mode, null);
+    }
+
+    private static PullRequestDetails details(PullRequestState state) {
+        return new PullRequestDetails(null, null, state, null, null, null, null);
     }
 
     private String git(Path directory, String... args) throws Exception {

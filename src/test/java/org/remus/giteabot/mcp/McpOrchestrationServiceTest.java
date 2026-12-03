@@ -2,11 +2,14 @@ package org.remus.giteabot.mcp;
 
 import org.junit.jupiter.api.Test;
 import org.remus.giteabot.admin.EncryptionService;
+import org.remus.giteabot.config.ApplicationVersion;
 import org.remus.giteabot.secret.FakeSecretSource;
 import org.remus.giteabot.secret.KeyResolveException;
 import org.remus.giteabot.secret.SecretSourceRegistry;
 import org.remus.giteabot.secret.SecretTemplateParser;
-import org.remus.giteabot.systemsettings.McpConfiguration;
+import org.remus.giteabot.systemsettings.entity.McpConfiguration;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.boot.info.BuildProperties;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -32,8 +35,11 @@ class McpOrchestrationServiceTest {
             "MCP_BROKEN", SECRET_WITH_LINE_BREAK)))));
     private final McpConfigurationParser configurationParser = new McpConfigurationParser(secretTemplateParser);
     private final McpServerDiscovery serverDiscovery = new McpServerDiscovery(configurationParser);
+    private final McpOAuthTokenProvider oauthTokenProvider = new McpOAuthTokenProvider();
     private final McpOrchestrationService service =
-            new McpOrchestrationService(serverDiscovery, encryptionService);
+            new McpOrchestrationService(serverDiscovery, encryptionService,
+                    new ApplicationVersion(new StaticListableBeanFactory().getBeanProvider(BuildProperties.class)),
+                    oauthTokenProvider);
 
     @Test
     void discoverServers_decryptsPersistedConfiguration() {
@@ -61,7 +67,7 @@ class McpOrchestrationServiceTest {
                 """);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://example.test/mcp")).GET();
 
-        service.applyHeaders(request, server);
+        service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress());
 
         HttpRequest built = request.build();
         assertEquals("Bearer s3cret", built.headers().firstValue("Authorization").orElseThrow());
@@ -75,7 +81,7 @@ class McpOrchestrationServiceTest {
                 """);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://example.test/mcp")).GET();
 
-        service.applyHeaders(request, server);
+        service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress());
 
         assertEquals("Bearer plain", request.build().headers().firstValue("Authorization").orElseThrow());
     }
@@ -87,7 +93,7 @@ class McpOrchestrationServiceTest {
                 """);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://example.test/mcp")).GET();
 
-        service.applyHeaders(request, server);
+        service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress());
 
         assertEquals("Bearer ${env:UNKNOWN}", request.build().headers().firstValue("Authorization").orElseThrow());
     }
@@ -102,7 +108,7 @@ class McpOrchestrationServiceTest {
                 """);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://example.test/mcp")).GET();
 
-        service.applyHeaders(request, server);
+        service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress());
 
         assertEquals("padded-value", request.build().headers().firstValue("X-Api-Key").orElseThrow());
     }
@@ -117,7 +123,7 @@ class McpOrchestrationServiceTest {
 
         // the JDK's own IllegalArgumentException quotes the rejected value, and that message reaches
         // the log and the tool result - neither the message nor a cause may carry the secret
-        assertThatThrownBy(() -> service.applyHeaders(request, server))
+        assertThatThrownBy(() -> service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress()))
                 .isInstanceOf(KeyResolveException.class)
                 .hasMessageContaining("X-Api-Key")
                 .hasMessageNotContaining(SECRET_WITH_LINE_BREAK)
@@ -133,7 +139,7 @@ class McpOrchestrationServiceTest {
                 """);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://example.test/mcp")).GET();
 
-        assertThatThrownBy(() -> service.applyHeaders(request, server))
+        assertThatThrownBy(() -> service.applyHeaders(request, server, new McpOrchestrationService.AttemptProgress()))
                 .isInstanceOf(KeyResolveException.class)
                 .hasMessageContaining("Authorization")
                 .hasMessageNotContaining("s3cret-first-line")
@@ -143,7 +149,7 @@ class McpOrchestrationServiceTest {
     @Test
     void resolveTransportEndpoint_streamableHttpUsesConfiguredMcpEndpointWithoutTrailingSlash() {
         McpOrchestrationService.TransportEndpoint endpoint = service.resolveTransportEndpoint(
-                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of()));
+                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of(), null));
 
         assertFalse(endpoint.sse());
         assertEquals("https://api.githubcopilot.com", endpoint.baseUri());
@@ -153,7 +159,7 @@ class McpOrchestrationServiceTest {
     @Test
     void resolveTransportEndpoint_streamableHttpPreservesNestedEndpointPath() {
         McpOrchestrationService.TransportEndpoint endpoint = service.resolveTransportEndpoint(
-                new McpServerDefinition("docs", "streamable-http", "https://example.test/api/mcp", null, Map.of()));
+                new McpServerDefinition("docs", "streamable-http", "https://example.test/api/mcp", null, Map.of(), null));
 
         assertFalse(endpoint.sse());
         assertEquals("https://example.test", endpoint.baseUri());
@@ -163,7 +169,7 @@ class McpOrchestrationServiceTest {
     @Test
     void resolveTransportEndpoint_sseUsesExplicitSseEndpointPath() {
         McpOrchestrationService.TransportEndpoint endpoint = service.resolveTransportEndpoint(
-                new McpServerDefinition("docs", "sse", "https://example.test/api/sse", null, Map.of()));
+                new McpServerDefinition("docs", "sse", "https://example.test/api/sse", null, Map.of(), null));
 
         assertTrue(endpoint.sse());
         assertEquals("https://example.test", endpoint.baseUri());
@@ -173,7 +179,7 @@ class McpOrchestrationServiceTest {
     @Test
     void resolveTransportEndpoint_sseAppendsDefaultEndpointUnderConfiguredBasePath() {
         McpOrchestrationService.TransportEndpoint endpoint = service.resolveTransportEndpoint(
-                new McpServerDefinition("docs", "sse", "https://example.test/api", null, Map.of()));
+                new McpServerDefinition("docs", "sse", "https://example.test/api", null, Map.of(), null));
 
         assertTrue(endpoint.sse());
         assertEquals("https://example.test", endpoint.baseUri());
@@ -183,7 +189,7 @@ class McpOrchestrationServiceTest {
     @Test
     void connectionAttempts_streamableHttpTriesConfiguredTrailingSlashBeforeNormalizedEndpoint() {
         List<McpOrchestrationService.McpConnectionAttempt> attempts = service.connectionAttempts(
-                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of()));
+                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of(), null));
 
         assertEquals("/mcp/", attempts.get(0).endpoint().endpoint());
         assertEquals("https://api.githubcopilot.com", attempts.get(0).endpoint().baseUri());
@@ -195,9 +201,12 @@ class McpOrchestrationServiceTest {
     @Test
     void connectionAttempts_streamableHttpFallsBackToOlderProtocolVersions() {
         List<McpOrchestrationService.McpConnectionAttempt> attempts = service.connectionAttempts(
-                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of()));
+                new McpServerDefinition("github", "url", "https://api.githubcopilot.com/mcp/", null, Map.of(), null));
 
-        assertEquals(List.of("2024-11-05", "2025-03-26", "2025-06-18"), attempts.get(0).protocolVersions());
+        // The MCP client sends the last entry as the requested version and rejects a server answer
+        // that is not contained in the list, so the newest supported version must come last.
+        assertEquals(List.of("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"),
+                attempts.getFirst().protocolVersions());
         assertTrue(attempts.stream().anyMatch(attempt -> attempt.protocolVersions().equals(List.of("2024-11-05", "2025-03-26"))));
         assertTrue(attempts.stream().anyMatch(attempt -> attempt.protocolVersions().equals(List.of("2024-11-05"))));
     }

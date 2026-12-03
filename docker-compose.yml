@@ -14,6 +14,9 @@ services:
       # (optional for tokens, required for SSH private keys)
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
       APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:8080}
+      # Footers of published agentic-review and follow-up comments (Markdown). Empty disables.
+      REVIEW_COMMENT_FOOTER: ${REVIEW_COMMENT_FOOTER:-*Agentic review by [AI Git Bot](https://gitbot.eu)*}
+      REVIEW_COMMENT_CLARIFICATION_FOOTER: ${REVIEW_COMMENT_CLARIFICATION_FOOTER:-*Agentic review follow-up by [AI Git Bot](https://gitbot.eu)*}
       # Web UI login: native (default) or oauth (OAuth/OIDC discovery).
       GITEABOT_SECURITY_LOGIN_METHOD: ${GITEABOT_SECURITY_LOGIN_METHOD:-native}
       GITEABOT_SECURITY_OAUTH_CLIENT_ID: ${GITEABOT_SECURITY_OAUTH_CLIENT_ID:-}
@@ -35,6 +38,13 @@ services:
       # Timeout (seconds) for each validation command the coding agent runs: the
       # build/test tools and any repository-provided `execute` script.
       AGENT_VALIDATION_TOOL_TIMEOUT_SECONDS: ${AGENT_VALIDATION_TOOL_TIMEOUT_SECONDS:-300}
+      # execute-code runs the model-written program as one of the identities in this pool, one slot
+      # per execution, switching to it with sudo before the interpreter starts. Both the pool and the
+      # sudo rule that allows the switch are created by the image from the same file; listed here so a
+      # stack can point them somewhere else. An empty pool runs the program as appuser (see
+      # DEPLOYMENT.md before doing that).
+      AGENT_CODE_EXECUTION_SANDBOX_SLOTS: ${AGENT_CODE_EXECUTION_SANDBOX_SLOTS:-/etc/execute-code/sandbox-slots}
+      AGENT_CODE_EXECUTION_SUDO: ${AGENT_CODE_EXECUTION_SUDO:-/usr/bin/sudo}
       # Optional: capture raw AI request/response payloads in the usage audit log.
       # Disabled by default because payloads can be large and may contain sensitive prompts.
       AI_USAGE_RAW_PAYLOADS_ENABLED: ${AI_USAGE_RAW_PAYLOADS_ENABLED:-false}
@@ -43,6 +53,11 @@ services:
       # reasoning in dedicated blocks that are discarded. effort: low|medium|high|xhigh|max.
       ANTHROPIC_EXTENDED_THINKING_ENABLED: ${ANTHROPIC_EXTENDED_THINKING_ENABLED:-false}
       ANTHROPIC_EXTENDED_THINKING_EFFORT: ${ANTHROPIC_EXTENDED_THINKING_EFFORT:-high}
+      # chat_template_kwargs for the OpenAI-compatible provider (vLLM, llama.cpp server).
+      # JSON object sent on every request; it overrides the server's
+      # --default-chat-template-kwargs for this bot. Keys/value types are the served
+      # model template's, e.g. {"enable_thinking":true,"reasoning_effort":"low"}.
+      OPENAI_CHAT_TEMPLATE_KWARGS: ${OPENAI_CHAT_TEMPLATE_KWARGS:-}
       PROMETHEUS_ENABLED: false
     depends_on:
       db:

@@ -3,6 +3,7 @@ package org.remus.giteabot.prworkflow.config;
 import org.junit.jupiter.api.Test;
 import org.remus.giteabot.prworkflow.PrWorkflow;
 import org.remus.giteabot.prworkflow.PrWorkflowRegistry;
+import org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.test.context.support.WithMockUser;
@@ -41,6 +42,28 @@ class WorkflowConfigurationControllerMvcTest {
     @Autowired private WorkflowSelectionRepository selectionRepository;
     @Autowired private PrWorkflowRegistry registry;
     @Autowired private TransactionTemplate tx;
+
+    @Test
+    @WithMockUser(roles = "ADMIN")
+    void agenticReviewProgressDefaultsToUncheckedAndDescribesLifecycle() throws Exception {
+        MockMvc mvc = MockMvcBuilders.webAppContextSetup(wac).apply(springSecurity()).build();
+        Long cfgId = tx.execute(s -> {
+            WorkflowConfiguration cfg = new WorkflowConfiguration();
+            cfg.setName("Progress-" + System.nanoTime());
+            cfg.setCreatedAt(Instant.now());
+            cfg.setUpdatedAt(Instant.now());
+            return configurationRepository.save(cfg).getId();
+        });
+
+        String html = mvc.perform(get("/system-settings/workflow-configurations/{id}/workflows", cfgId)
+                        .param("lang", "zh_CN"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var input = java.util.regex.Pattern.compile(
+                "<input[^>]*id=\"param-agentic-review-enableProgressComments\"[^>]*>").matcher(html);
+        assertTrue(input.find(), "The agentic-review option must render a progress checkbox");
+        org.junit.jupiter.api.Assertions.assertFalse(input.group().contains("checked"));
+        assertTrue(html.contains("审查或追问期间持续更新同一条进度评论"));
+    }
 
     @Test
     @WithMockUser(roles = "ADMIN")
@@ -163,7 +186,7 @@ class WorkflowConfigurationControllerMvcTest {
         mvc.perform(req).andExpect(status().is3xxRedirection());
     }
 
-    private static String sample(org.remus.giteabot.prworkflow.WorkflowParamField field, String tag) {
+    private static String sample(org.remus.giteabot.prworkflow.model.WorkflowParamField field, String tag) {
         return switch (field.type()) {
             case STRING, TEXT, SECRET -> tag + "-" + field.name();
             case BOOLEAN -> Boolean.toString(tag.equals("alpha"));

@@ -1,6 +1,8 @@
 package org.remus.giteabot.ai;
 
-import org.remus.giteabot.admin.AiIntegration;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.ai.model.AiProviderType;
+import org.remus.giteabot.ai.model.ModelFlavor;
 import org.springframework.web.client.RestClient;
 
 import java.util.List;
@@ -13,16 +15,9 @@ import java.util.List;
 public interface AiProviderMetadata {
 
     /**
-     * Returns the unique provider type identifier (e.g., "anthropic", "openai").
+     * Returns the provider type this metadata implements.
      */
-    String getProviderType();
-
-    /**
-     * Returns the human-readable provider name shown in the admin UI.
-     */
-    default String getDisplayName() {
-        return getProviderType();
-    }
+    AiProviderType getProviderType();
 
     /**
      * Returns the default API URL for this provider.
@@ -54,8 +49,16 @@ public interface AiProviderMetadata {
     boolean requiresApiKey();
 
     /**
+     * Derives settings the form does not set directly, such as an API URL implied
+     * by another setting. Makes no network calls, so it can run on unsaved values.
+     * Callers run it before {@link #validateConfiguration} and before building a client.
+     */
+    default void canonicalize(AiIntegration integration) {
+    }
+
+    /**
      * Validates provider-specific settings and the resolved plaintext key before
-     * saving. Providers may canonicalize derived settings such as their API URL.
+     * saving, after {@link #canonicalize} has run.
      * A null key denotes an explicitly cleared or not yet configured credential.
      */
     default void validateConfiguration(AiIntegration integration, String apiKey) {

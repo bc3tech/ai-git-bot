@@ -9,23 +9,22 @@ import org.remus.giteabot.agent.loop.AgentRunContext;
 import org.remus.giteabot.agent.loop.LoopOutcome;
 import org.remus.giteabot.agent.loop.StepDecision;
 import org.remus.giteabot.agent.loop.ToolingMode;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
+import org.remus.giteabot.agent.session.entity.AgentSession;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
-import org.remus.giteabot.agent.tools.ToolCallContext;
+import org.remus.giteabot.agent.tools.model.ToolCallContext;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceService;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
+import org.remus.giteabot.agent.validation.Workspace;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
 import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.repository.RepositoryApiClient;
 import tools.jackson.databind.node.JsonNodeFactory;
 
-import java.nio.file.Path;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,6 +34,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -54,7 +54,7 @@ class CodingAgentStrategyTest {
 
     @Mock private RepositoryApiClient repositoryClient;
     @Mock private AgentSessionService sessionService;
-    @Mock private WorkspaceService workspaceService;
+    @Mock private Workspace workspace;
     @Mock private IssueNotificationService notificationService;
     @Mock private BranchSwitcher branchSwitcher;
     @Mock private AgentToolRouter toolRouter;
@@ -76,7 +76,7 @@ class CodingAgentStrategyTest {
         promptBuilder = new AgentPromptBuilder();
         responseParser = new AiResponseParser();
         AgentSession session = new AgentSession("o", "r", 1L, "t");
-        ctx = new AgentRunContext(session, "o", "r", 1L, Path.of("/tmp/ws"), "main");
+        ctx = AgentRunContext.forIssue(session, "o", "r", 1L, workspace, "main");
         // The native tool path consults the branch switcher on every round.
         lenient().when(branchSwitcher.apply(any(), anyString(), anyList(), any()))
                 .thenAnswer(inv -> new BranchSwitcher.Result("main", "main", inv.getArgument(2)));
@@ -85,7 +85,7 @@ class CodingAgentStrategyTest {
     private CodingAgentStrategy newStrategy() {
         return new CodingAgentStrategy("sys", promptBuilder, responseParser, notificationService,
                 sessionService, branchSwitcher, toolRouter, toolCatalog,
-                workspaceService, agentConfig, null, McpToolCatalog.empty(), null,
+                agentConfig, null, McpToolCatalog.empty(), null,
                 (owner, repo, branch, files, tools, ws) -> "fetched-context");
     }
 
@@ -126,6 +126,65 @@ class CodingAgentStrategyTest {
                 StopReason.TOOL_USE, 0L, 0L);
     }
 
+    /** A native round that only reads the repository (rg, cat, tree). */
+    private static ChatTurn nativeContextOnlyTurn() {
+        JsonNodeFactory nodes = JsonNodeFactory.instance;
+        var rgArgs = nodes.objectNode();
+        rgArgs.put("pattern", "class X");
+        var catArgs = nodes.objectNode();
+        catArgs.put("path", "src/X.java");
+        var treeArgs = nodes.objectNode();
+        treeArgs.put("path", "src");
+        return new ChatTurn("", List.of(
+                new ToolCall("call-1", "rg", rgArgs),
+                new ToolCall("call-2", "cat", catArgs),
+                new ToolCall("call-3", "tree", treeArgs)),
+                StopReason.TOOL_USE, 0L, 0L);
+    }
+
+    @Test
+    void step_contextOnlyRound_postsNoPlanComment() {
+        // Read-only lookups used to announce every round on the issue (seven comments in
+        // 22 seconds on one run). Only rounds that change files or run validation are
+        // worth a comment.
+        lenient().when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
+                .thenReturn(new ToolResult(true, 0, "ok", ""));
+        ctx.setToolingMode(ToolingMode.NATIVE);
+
+        StepDecision d = newStrategy().step(ctx, nativeContextOnlyTurn(), 1);
+
+        assertThat(d).isInstanceOf(StepDecision.ContinueWithToolResults.class);
+        verify(notificationService, never()).postNativeToolPlanComment(
+                anyString(), anyString(), any(), any(), anyList());
+    }
+
+    @Test
+    void step_fileAndValidationRound_postsExactlyOnePlanComment() {
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
+        when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
+                .thenReturn(new ToolResult(true, 0, "File written", ""))
+                .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
+        ctx.setToolingMode(ToolingMode.NATIVE);
+
+        newStrategy().step(ctx, nativeWriteAndValidateTurn(), 1);
+
+        verify(notificationService, times(1)).postNativeToolPlanComment(
+                eq("o"), eq("r"), eq(1L), eq(""), anyList());
+    }
+
+    @Test
+    void step_validationOnlyRound_postsExactlyOnePlanComment() {
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
+        when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
+                .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
+        ctx.setToolingMode(ToolingMode.NATIVE);
+
+        newStrategy().step(ctx, nativeValidationOnlyTurn(), 1);
+
+        verify(notificationService, times(1)).postNativeToolPlanComment(
+                eq("o"), eq("r"), eq(1L), eq(""), anyList());
+    }
+
     @Test
     void step_validationFailsThenSucceeds_continuesAndFinishesAfterRetry() {
         // Round 1: write-file + mvn — mvn fails. Round 2: write-file + mvn — mvn passes.
@@ -140,7 +199,7 @@ class CodingAgentStrategyTest {
                 .thenReturn(new ToolResult(false, 1, "", "compile error")) // mvn fail
                 .thenReturn(new ToolResult(true, 0, "ok", ""))   // write-file
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", "")); // mvn pass
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(true);
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
 
         CodingAgentStrategy strategy = newStrategy();
 
@@ -167,7 +226,7 @@ class CodingAgentStrategyTest {
         lenient().when(orchestration.isMcpTool(any(), eq("write-file"))).thenReturn(false);
         CodingAgentStrategy strategy = new CodingAgentStrategy("sys", promptBuilder, responseParser,
                 notificationService, sessionService, branchSwitcher, toolRouter,
-                toolCatalog, workspaceService, agentConfig, orchestration, catalog, null,
+                toolCatalog, agentConfig, orchestration, catalog, null,
                 (a, b, c, d, e, f) -> "ctx");
 
         String response = """
@@ -181,7 +240,7 @@ class CodingAgentStrategyTest {
                 .thenReturn(new ToolResult(true, 0, "ok", ""))   // write-file
                 .thenReturn(new ToolResult(true, 0, "ok", ""))   // mvn pass
                 .thenReturn(new ToolResult(false, 1, "", "mcp boom")); // mcp fail
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(true);
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
 
         StepDecision d = strategy.step(ctx, response, 1);
 
@@ -195,11 +254,11 @@ class CodingAgentStrategyTest {
         // that carries no tool_calls and is NOT a JSON plan. When the agent has
         // already produced workspace changes, such a turn means "I'm done" and
         // must finish successfully — not be fed to the JSON parser and hard-fail.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(true);
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
         ctx.setToolingMode(org.remus.giteabot.agent.loop.ToolingMode.NATIVE);
-        org.remus.giteabot.ai.ChatTurn textOnly = new org.remus.giteabot.ai.ChatTurn(
+        org.remus.giteabot.ai.model.ChatTurn textOnly = new org.remus.giteabot.ai.model.ChatTurn(
                 "I've implemented the feature and the build passes.",
-                List.of(), org.remus.giteabot.ai.StopReason.END_TURN, 0L, 0L);
+                List.of(), org.remus.giteabot.ai.model.StopReason.END_TURN, 0L, 0L);
 
         StepDecision d = newStrategy().step(ctx, textOnly, 1);
 
@@ -212,7 +271,7 @@ class CodingAgentStrategyTest {
         // A plain-language turn before any work is done (no tool_calls, no
         // workspace changes) must not fail the run, and must not loop either:
         // one nudge names both exits — call tools, or answer without tools.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         ctx.setToolingMode(ToolingMode.NATIVE);
 
         StepDecision d = newStrategy().step(ctx,
@@ -235,7 +294,7 @@ class CodingAgentStrategyTest {
     void step_nativeAnswerAfterNudge_finishesWithAnswerPayload() {
         // The reported bug: the model answers a read-only issue and the run must
         // end by publishing that answer instead of nudging until the round cap.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         ctx.setToolingMode(ToolingMode.NATIVE);
         CodingAgentStrategy strategy = newStrategy();
         String answer = """
@@ -264,7 +323,7 @@ class CodingAgentStrategyTest {
         // published — a shorter restatement beats a longer earlier turn, and it never
         // resolves to the pre-nudge narration. The nudge asks for the full answer again,
         // so a complying model does not lose anything by this rule.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         ctx.setToolingMode(ToolingMode.NATIVE);
         CodingAgentStrategy strategy = newStrategy();
         String narration = "Let me look into how the Docker setup works and then decide what to change.";
@@ -285,7 +344,7 @@ class CodingAgentStrategyTest {
         // which then asks for it again. When that second reply is empty or truncated the
         // earlier complete answer is published rather than failing a run that answered —
         // and when there is no complete turn at all the run still fails.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         ctx.setToolingMode(ToolingMode.NATIVE);
         String answer = "docker-compose.yaml starts with version, services, then the ollama service.";
 
@@ -312,7 +371,7 @@ class CodingAgentStrategyTest {
     void step_nativeTruncatedTurnsOnly_failsWithoutPublishingAnAnswer() {
         // A MAX_TOKENS turn is truncated, so it must never be posted as the answer, and a
         // run whose every turn was truncated has no complete turn to fall back to.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         ctx.setToolingMode(ToolingMode.NATIVE);
         CodingAgentStrategy strategy = newStrategy();
 
@@ -333,7 +392,7 @@ class CodingAgentStrategyTest {
         // it, so with a single retry configured the next real tool round was
         // rejected by `attempt > maxRetries` before executing anything.
         agentConfig.getBudget().setMaxValidationRetries(1);
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false, true);
+        when(workspace.hasUncommittedChanges()).thenReturn(false, true);
         when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
                 .thenReturn(new ToolResult(true, 0, "ok", ""))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
@@ -353,7 +412,7 @@ class CodingAgentStrategyTest {
     void step_proseAfterAttemptedImplementationWithoutDiff_failsInsteadOfAnswering() {
         // An implementation attempt that leaves no diff must keep reporting failure:
         // answering "no changes needed" after trying to change files would hide it.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
                 .thenReturn(new ToolResult(true, 0, "ok", ""));
         ctx.setToolingMode(ToolingMode.NATIVE);
@@ -376,7 +435,7 @@ class CodingAgentStrategyTest {
     void step_fileOnlyRoundWithoutDiffThenProse_failsInsteadOfAnswering() {
         // A file write that left no diff is still an implementation attempt, so the run
         // must report failure rather than publish "nothing needed changing".
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
                 .thenReturn(new ToolResult(true, 0, "File written", ""));
         ctx.setToolingMode(ToolingMode.NATIVE);
@@ -398,7 +457,7 @@ class CodingAgentStrategyTest {
         // "run the tests and tell me whether they pass": the model runs the suite, reports
         // the result and changes no file. A validation call is not an implementation
         // attempt, so the answer exit stays open and the report is published.
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
         ctx.setToolingMode(ToolingMode.NATIVE);
@@ -419,6 +478,74 @@ class CodingAgentStrategyTest {
     }
 
     @Test
+    void step_mutationRoundThatFinishes_handsTheExecutedResultsToTheLoop() {
+        // The coding agent stops as soon as a mutation leaves a diff. Those results have
+        // to travel on the decision: the loop writes the session, and an assistant turn
+        // whose ids nothing answers is replayed as prose — which is why the follow-up run
+        // re-applied a patch whose outcome the previous run never recorded.
+        agentConfig.getValidation().setEnabled(false);
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
+        when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
+                .thenReturn(new ToolResult(true, 0, "File written", ""));
+        ctx.setToolingMode(ToolingMode.NATIVE);
+
+        StepDecision d = newStrategy().step(ctx, nativeWriteOnlyTurn(), 1);
+
+        assertThat(d).isInstanceOf(StepDecision.Finish.class);
+        StepDecision.Finish finish = (StepDecision.Finish) d;
+        assertThat(finish.outcome().success()).isTrue();
+        assertThat(finish.executedCalls()).extracting(StepDecision.ToolCallResult::toolCallId)
+                .containsExactly("call-1");
+        assertThat(finish.executedCalls().get(0).resultText()).contains("File written");
+    }
+
+    @Test
+    void step_toolRoundBudgetExhausted_answersTheCallsItNeverRan() {
+        // The give-up branch stops on a tool-call turn without running anything. Every
+        // announced id still needs an answer, or the turn replays as an announcement with
+        // no outcome and the next run makes the same call again.
+        agentConfig.getValidation().setMaxToolExecutions(0);
+        ctx.setToolingMode(ToolingMode.NATIVE);
+
+        StepDecision d = newStrategy().step(ctx, nativeWriteOnlyTurn(), 1);
+
+        assertThat(d).isInstanceOf(StepDecision.Finish.class);
+        StepDecision.Finish finish = (StepDecision.Finish) d;
+        assertThat(finish.outcome().success()).isFalse();
+        assertThat(finish.executedCalls()).extracting(StepDecision.ToolCallResult::toolCallId)
+                .containsExactly("call-1");
+        assertThat(finish.executedCalls().get(0).resultText())
+                .startsWith("not executed — ")
+                .contains("tool-round budget");
+    }
+
+    @Test
+    void step_attemptBudgetExhausted_answersTheCallsItNeverRan() {
+        // Same contract on the validation-retry give-up: the round that trips the cap
+        // announced tool calls and executed none of them.
+        agentConfig.getBudget().setMaxValidationRetries(1);
+        when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
+                .thenReturn(new ToolResult(true, 0, "ok", ""))              // write-file
+                .thenReturn(new ToolResult(false, 1, "", "compile error")); // mvn fails
+        ctx.setToolingMode(ToolingMode.NATIVE);
+        CodingAgentStrategy strategy = newStrategy();
+
+        assertThat(strategy.step(ctx, nativeWriteAndValidateTurn(), 1))
+                .isInstanceOf(StepDecision.ContinueWithToolResults.class);
+
+        StepDecision d = strategy.step(ctx, nativeWriteAndValidateTurn(), 2);
+
+        assertThat(d).isInstanceOf(StepDecision.Finish.class);
+        StepDecision.Finish finish = (StepDecision.Finish) d;
+        assertThat(finish.outcome().success()).isFalse();
+        assertThat(finish.executedCalls()).extracting(StepDecision.ToolCallResult::toolCallId)
+                .containsExactly("call-1", "call-2");
+        assertThat(finish.executedCalls()).allSatisfy(result ->
+                assertThat(result.resultText()).startsWith("not executed — ")
+                        .contains("attempt budget"));
+    }
+
+    @Test
     void step_fileOnlyResponseWithoutValidationTool_finishesAsSuccess() {
         String response = """
                 ```json
@@ -427,13 +554,13 @@ class CodingAgentStrategyTest {
                 ```""";
         when(toolRouter.execute(eq(AgentToolRouter.Mode.CODING), any(ToolCallContext.class)))
                 .thenReturn(new ToolResult(true, 0, "ok", ""));
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(true);
+        when(workspace.hasUncommittedChanges()).thenReturn(true);
 
         StepDecision d = newStrategy().step(ctx, response, 1);
 
         assertThat(d).isInstanceOf(StepDecision.Finish.class);
         assertThat(((StepDecision.Finish) d).outcome().success()).isTrue();
-        verify(workspaceService).hasUncommittedChanges(any());
+        verify(workspace).hasUncommittedChanges();
     }
 }
 

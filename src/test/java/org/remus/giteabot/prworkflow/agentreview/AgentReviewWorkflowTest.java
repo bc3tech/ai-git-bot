@@ -4,15 +4,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowCategory;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.WorkflowResult;
-import org.remus.giteabot.prworkflow.WorkflowResultStatus;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.agentreview.model.AgentReviewLearningSettings;
 import org.remus.giteabot.prworkflow.config.WorkflowSelectionService;
+import org.remus.giteabot.prworkflow.model.PrWorkflowCategory;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
+import org.remus.giteabot.prworkflow.model.WorkflowParamField;
+import org.remus.giteabot.prworkflow.model.WorkflowResult;
+import org.remus.giteabot.prworkflow.model.WorkflowResultStatus;
+import org.remus.giteabot.repository.model.RepositoryType;
 
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -29,6 +34,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.never;
@@ -70,6 +76,102 @@ class AgentReviewWorkflowTest {
         assertEquals(PrWorkflowCategory.REVIEW, wf.category());
         assertEquals(9, wf.paramsSchema().fields().size());
         assertFalse(wf.paramsSchema().isEmpty());
+        var progress = wf.paramsSchema().fields().stream()
+                .filter(field -> field.name().equals("enableProgressComments")).findFirst().orElseThrow();
+        assertEquals(WorkflowParamField.ParamType.BOOLEAN, progress.type());
+        assertEquals("false", progress.defaultValue());
+        org.assertj.core.api.Assertions.assertThat(progress.description()).contains("review or clarification");
+    }
+
+    @Test
+    void theLearningParametersShipOnlyImplementedModesAndDefaultToOff() {
+        var schema = workflow().paramsSchema();
+        var mode = schema.require("learningMode");
+        assertEquals(WorkflowParamField.ParamType.ENUM, mode.type());
+        assertEquals("OFF", mode.defaultValue());
+        org.assertj.core.api.Assertions.assertThat(mode.allowedValues())
+                .extracting(WorkflowParamField.EnumOption::key)
+                .containsExactly("OFF", "CURATED");
+        // The configuration is shared between bots; the form has to say so.
+        org.assertj.core.api.Assertions.assertThat(mode.description()).contains("shared");
+
+        var maintainers = schema.require("learningMaintainers");
+        assertEquals(WorkflowParamField.ParamType.TEXT, maintainers.type());
+        org.assertj.core.api.Assertions.assertThat(maintainers.defaultValue()).isNull();
+        org.assertj.core.api.Assertions.assertThat(maintainers.description()).contains("nobody");
+    }
+
+    @Test
+    void invalidLearningParametersAreRefusedByTheWorkflow() {
+        org.assertj.core.api.Assertions.assertThat(workflow().validateParams(
+                Map.of("learningMode", "CURATED", "learningMaintainers", "alex\nmaria")))
+                .isEmpty();
+        org.assertj.core.api.Assertions.assertThat(workflow().validateParams(
+                Map.of("learningMaintainers", "two names"))).hasSize(1);
+    }
+
+    @Test
+    void theFeedbackParameterSaysItGatesFeedbackCommands() {
+        var feedback = workflow().paramsSchema().fields().stream()
+                .filter(field -> field.name().equals("feedbackEnabled")).findFirst().orElseThrow();
+
+        // The switch does two things — accept @bot feedback commands and keep the evidence snapshot
+        // — so its label has to name the one an operator will search for.
+        org.assertj.core.api.Assertions.assertThat(feedback.label()).containsIgnoringCase("feedback");
+        org.assertj.core.api.Assertions.assertThat(feedback.description())
+                .contains("@bot feedback")
+                .contains("diff");
+    }
+
+    @Test
+    void aSuppressedPublicationIsASkippedRunNotAFailure() {
+        Bot bot = new Bot();
+        var cfg = new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
+        cfg.setId(7L);
+        bot.setWorkflowConfiguration(cfg);
+        GitIntegration git = new GitIntegration();
+        git.setProviderType(RepositoryType.GITHUB);
+        bot.setGitIntegration(git);
+        when(selectionService.resolveParams(7L, "agentic-review")).thenReturn(Map.of());
+        AgentReviewService service = mock(AgentReviewService.class);
+        when(serviceFactory.create(bot)).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(), any(),
+                anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.SUPPRESSED);
+
+        // A head that moved while the review ran is normal; calling it a failure hides that the
+        // review was correctly held back.
+        assertEquals(WorkflowResultStatus.SKIPPED, workflow().run(context(bot)).status());
+    }
+
+    @ParameterizedTest
+    @EnumSource(RepositoryType.class)
+    void progressIsEnabledForEveryProviderWhenSelected(RepositoryType provider) {
+        Bot bot = new Bot();
+        var cfg = new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
+        cfg.setId(7L);
+        bot.setWorkflowConfiguration(cfg);
+        GitIntegration git = new GitIntegration();
+        git.setProviderType(provider);
+        bot.setGitIntegration(git);
+        when(selectionService.resolveParams(7L, "agentic-review"))
+                .thenReturn(Map.of("enableProgressComments", true));
+        AgentReviewService service = mock(AgentReviewService.class);
+        when(serviceFactory.create(bot)).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(), any(),
+                anyLong(), any(), anyBoolean(), any())).thenReturn(AgentReviewService.ReviewResult.POSTED);
+        when(service.answerClarification(any(), anyString(), anyInt(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.POSTED);
+
+        assertEquals(WorkflowResultStatus.SUCCESS, workflow().run(context(bot)).status());
+        PrWorkflowContext clarification = new PrWorkflowContext(bot, new WebhookPayload(), 1L,
+                (name, log) -> { }, () -> false,
+                Map.of(PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "Why was this changed?"), null);
+        assertEquals(WorkflowResultStatus.SUCCESS, workflow().run(clarification).status());
+
+        verify(service).reviewPullRequest(any(), anyInt(), anyBoolean(), any(),
+                eq(1L), isNull(), eq(true), any());
+        verify(service).answerClarification(any(), anyString(), anyInt(), eq(true), any());
     }
 
     @Test
@@ -83,52 +185,49 @@ class AgentReviewWorkflowTest {
     @Test
     void run_usesDefaults_whenNoConfiguration_andReportsSuccess() {
         AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.POSTED));
+        when(serviceFactory.create(any())).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.POSTED);
 
         Bot bot = new Bot();
 
         WorkflowResult result = workflow().run(context(bot));
 
         assertEquals(WorkflowResultStatus.SUCCESS, result.status());
-        verify(service).reviewPullRequestDetailed(any(), eq(12), eq(false),
-                eq(AgentReviewWorkflow.DEFAULT_FORMAL_REVIEW_DECISION_PROMPT),
-                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), any(), eq(false));
+        verify(service).reviewPullRequest(any(), eq(12), eq(false),
+                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), eq(false), any());
     }
 
     @Test
     void run_honoursConfiguredParams_andSkipWhenNoReview() {
         Bot bot = new Bot();
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration cfg =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         cfg.setId(7L);
         bot.setWorkflowConfiguration(cfg);
 
         when(selectionService.resolveParams(7L, "agentic-review")).thenReturn(Map.of("maxToolRounds", 5));
         AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        lenient().when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                        any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.NO_DIFF));
+        when(serviceFactory.create(any())).thenReturn(service);
+        lenient().when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                        any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.NO_DIFF);
 
         WorkflowResult result = workflow().run(context(bot));
 
         assertEquals(WorkflowResultStatus.SKIPPED, result.status());
-        verify(service).reviewPullRequestDetailed(any(), eq(5), eq(false),
-                eq(AgentReviewWorkflow.DEFAULT_FORMAL_REVIEW_DECISION_PROMPT),
-                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), any(), eq(false));
+        verify(service).reviewPullRequest(any(), eq(5), eq(false),
+                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), eq(false), any());
     }
 
     @Test
     void run_reportsFailure_whenReviewCannotComplete() {
         AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.FAILED,
-                        ReviewDiagnostics.Category.CONTEXT_ROUND_LIMIT));
+        when(serviceFactory.create(any())).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.FAILED);
 
         WorkflowResult result = workflow().run(context(new Bot()));
 
@@ -141,8 +240,7 @@ class AgentReviewWorkflowTest {
                                          WorkflowResultStatus expected) {
         AgentReviewService service = mock(AgentReviewService.class);
         when(serviceFactory.create(any())).thenReturn(service);
-        when(service.answerClarificationDetailed(any(), anyString(), anyInt(), anyLong()))
-                .thenReturn(result(serviceResult));
+        when(service.answerClarification(any(), anyString(), anyInt(), anyBoolean(), any())).thenReturn(serviceResult);
         PrWorkflowContext context = new PrWorkflowContext(new Bot(), new WebhookPayload(), 1L,
                 (name, log) -> { }, () -> false,
                 Map.of(PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "Why was this changed?"), null);
@@ -153,48 +251,29 @@ class AgentReviewWorkflowTest {
     @Test
     void run_enablesFormalDecision_whenParamsSet() {
         Bot bot = new Bot();
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration cfg =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         cfg.setId(7L);
         bot.setWorkflowConfiguration(cfg);
 
         when(selectionService.resolveParams(7L, "agentic-review")).thenReturn(Map.of(
                 "maxToolRounds", 8,
                 "enableFormalReviewDecision", true,
-                "formalReviewDecisionPrompt", "Custom criteria here",
                 "blockerThreshold", 0,
                 "mediumThreshold", 2,
                 "lowThreshold", 5));
 
         AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.POSTED));
+        when(serviceFactory.create(any())).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.POSTED);
 
         WorkflowResult result = workflow().run(context(bot));
 
         assertEquals(WorkflowResultStatus.SUCCESS, result.status());
-        verify(service).reviewPullRequestDetailed(any(), eq(8), eq(true),
-                eq("Custom criteria here"),
-                eq(new AgentReviewService.SeverityThresholds(0, 2, 5)), eq(1L), isNull(), any(), eq(false));
-    }
-
-    @Test
-    void doubleCheckConfigurationReachesThePerBotService() {
-        Bot bot = new Bot();
-        var cfg = new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
-        cfg.setId(7L);
-        bot.setWorkflowConfiguration(cfg);
-        when(selectionService.resolveParams(7L, "agentic-review")).thenReturn(Map.of(
-                "doubleCheckEnabled", false, "doubleCheckMinSeverity", "HIGH", "doubleCheckAiIntegrationId", 42));
-        AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(), any(), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.POSTED));
-        workflow().run(context(bot));
-        verify(serviceFactory).create(eq(bot), eq(new org.remus.giteabot.review.grounding.DoubleCheckSettings(
-                false, org.remus.giteabot.review.grounding.DoubleCheckSettings.Severity.HIGH, 42L)));
+        verify(service).reviewPullRequest(any(), eq(8), eq(true),
+                eq(new AgentReviewService.SeverityThresholds(0, 2, 5)), eq(1L), isNull(), eq(false), any());
     }
 
     @Test
@@ -202,103 +281,45 @@ class AgentReviewWorkflowTest {
         when(selectionService.resolveParams(7L, "agentic-review")).thenReturn(Map.of());
 
         Bot bot = new Bot();
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration cfg =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         cfg.setId(7L);
         bot.setWorkflowConfiguration(cfg);
 
         AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.POSTED));
+        when(serviceFactory.create(any())).thenReturn(service);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.POSTED);
 
         workflow().run(context(bot));
 
-        verify(service).reviewPullRequestDetailed(any(), anyInt(), eq(false), anyString(),
-                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), any(), eq(false));
+        verify(service).reviewPullRequest(any(), anyInt(), eq(false),
+                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), eq(false), any());
     }
 
     @Test
-    void run_cancelledBeforeServiceCreationDoesNotAttemptNotice() {
-        PrWorkflowContext context = new PrWorkflowContext(new Bot(), new WebhookPayload(), 1L,
-                (name, excerpt) -> { }, () -> true);
-
-        org.junit.jupiter.api.Assertions.assertThrows(
-                org.remus.giteabot.prworkflow.WorkflowCancelledException.class,
-                () -> workflow().run(context));
-
-        verifyNoInteractions(serviceFactory);
-    }
-
-    @Test
-    void factoryFailureUsesPreServiceReporterAndPersistsItsUnavailableState() {
+    void feedbackCollection_comesFromThisRunsParams() {
         Bot bot = new Bot();
-        when(serviceFactory.create(eq(bot), any())).thenThrow(new IllegalStateException("private failure"));
-        AgentReviewService.DetailedResult setupFailure = new AgentReviewService.DetailedResult(
-                AgentReviewService.ReviewResult.FAILED,
-                new ReviewDiagnostics.Collector(null, null, null, 1L,
-                        null, null, null, null, null).snapshot(ReviewDiagnostics.Category.SETUP_FAILURE),
-                ReviewDiagnostics.NoticeStatus.UNAVAILABLE, "repository-client-unavailable");
-        when(serviceFactory.reportSetupFailure(eq(bot), any(), eq(1L), eq(false), any())).thenReturn(setupFailure);
-        AtomicReference<String> excerpt = new AtomicReference<>();
-        PrWorkflowContext context = new PrWorkflowContext(bot, new WebhookPayload(), 1L,
-                (name, text) -> excerpt.set(text), () -> false);
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
+        cfg.setId(7L);
+        bot.setWorkflowConfiguration(cfg);
+        when(selectionService.resolveParams(7L, "agentic-review"))
+                .thenReturn(Map.of("feedbackEnabled", true));
 
-        WorkflowResult result = workflow().run(context);
-
-        assertEquals(WorkflowResultStatus.FAILED, result.status());
-        org.junit.jupiter.api.Assertions.assertTrue(result.summary().contains("setup-failure"));
-        org.junit.jupiter.api.Assertions.assertTrue(excerpt.get().contains("noticeStatus=UNAVAILABLE"));
-        org.junit.jupiter.api.Assertions.assertTrue(excerpt.get().contains("repository-client-unavailable"));
-        verify(serviceFactory).reportSetupFailure(eq(bot), any(), eq(1L), eq(false), any());
-    }
-
-    @Test
-    void stepPersistenceFailureDoesNotTriggerASecondNoticeAttempt() {
-        Bot bot = new Bot();
-        AgentReviewService service = mock(AgentReviewService.class);
-        when(serviceFactory.create(any(), any())).thenReturn(service);
-        when(service.reviewPullRequestDetailed(any(), anyInt(), anyBoolean(), anyString(),
-                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), any(), anyBoolean()))
-                .thenReturn(result(AgentReviewService.ReviewResult.FAILED,
-                        ReviewDiagnostics.Category.CONTEXT_ROUND_LIMIT));
-        PrWorkflowContext context = new PrWorkflowContext(bot, new WebhookPayload(), 1L,
-                (name, excerpt) -> { throw new IllegalStateException("persistence failure"); }, () -> false);
-
-        WorkflowResult result = workflow().run(context);
-
-        assertEquals(WorkflowResultStatus.FAILED, result.status());
-        assertTrue(result.summary().contains("context-round-limit"));
-        verify(serviceFactory, never()).reportSetupFailure(any(), any(), anyLong(), anyBoolean(), any());
-    }
-
-    @Test
-    void clarificationPassesWorkflowRunIdToDetailedService() {
-        Bot bot = new Bot();
         AgentReviewService service = mock(AgentReviewService.class);
         when(serviceFactory.create(any())).thenReturn(service);
-        when(service.answerClarificationDetailed(any(), anyString(), anyInt(), anyLong()))
-                .thenReturn(result(AgentReviewService.ReviewResult.POSTED));
-        PrWorkflowContext context = new PrWorkflowContext(bot, new WebhookPayload(), 55L,
-                (name, excerpt) -> { }, () -> false,
-                Map.of(PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "Question"), null);
+        when(service.reviewPullRequest(any(), anyInt(), anyBoolean(),
+                any(AgentReviewService.SeverityThresholds.class), anyLong(), any(), anyBoolean(), any()))
+                .thenReturn(AgentReviewService.ReviewResult.POSTED);
 
-        workflow().run(context);
+        workflow().run(context(bot));
 
-        verify(service).answerClarificationDetailed(any(), eq("Question"), anyInt(), eq(55L));
-    }
-
-    private static AgentReviewService.DetailedResult result(AgentReviewService.ReviewResult result) {
-        return new AgentReviewService.DetailedResult(result, null,
-                ReviewDiagnostics.NoticeStatus.NOT_ATTEMPTED, null);
-    }
-
-    private static AgentReviewService.DetailedResult result(
-            AgentReviewService.ReviewResult result, ReviewDiagnostics.Category category) {
-        var diagnostics = new ReviewDiagnostics.Collector(10, 20, 4096, 1L,
-                "owner", "repo", 1L, "test", 1L).snapshot(category);
-        return new AgentReviewService.DetailedResult(result, diagnostics,
-                ReviewDiagnostics.NoticeStatus.DELIVERED, null);
+        verify(service).reviewPullRequest(any(), anyInt(), eq(false),
+                eq(new AgentReviewService.SeverityThresholds(null, null, null)), eq(1L), isNull(), eq(false),
+                eq(new AgentReviewLearningSettings(true)));
+        // the configuration is read once per run, not once per consumer of its params
+        verify(selectionService, times(1)).resolveParams(7L, "agentic-review");
     }
 }

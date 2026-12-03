@@ -3,12 +3,12 @@ package org.remus.giteabot.ai.openai;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.agent.shared.AgentJackson;
 import org.remus.giteabot.ai.AbstractAiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
 import org.remus.giteabot.ai.ToolNameSanitizer;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.JsonNode;
@@ -17,6 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * AI client implementation for OpenAI-compatible APIs.
@@ -24,7 +25,7 @@ import java.util.Locale;
  *
  * <p>Step 6: implements native function calling via {@code tools[]} +
  * {@code tool_calls}. Activation is gated by the per-integration
- * {@code use_legacy_tool_calling} switch (see {@link org.remus.giteabot.admin.AiIntegration}).</p>
+ * {@code use_legacy_tool_calling} switch (see {@link org.remus.giteabot.admin.entity.AiIntegration}).</p>
  */
 @Slf4j
 public class OpenAiClient extends AbstractAiClient {
@@ -32,14 +33,23 @@ public class OpenAiClient extends AbstractAiClient {
     private final RestClient restClient;
     private final boolean nativeToolsEnabled;
     private final OpenAiFlavor flavor;
+    /**
+     * Free-form switches sent as {@code chat_template_kwargs}; {@code null}
+     * when {@code openai.chat-template-kwargs} is unset, so the server's own
+     * defaults apply. The keys and value types are whatever the served
+     * model's chat template expects — the bot never interprets them.
+     */
+    private final Map<String, Object> chatTemplateKwargs;
     private final ObjectMapper jackson = AgentJackson.mapper();
 
     public OpenAiClient(RestClient restClient, String model, int maxTokens,
-                        boolean nativeToolsEnabled, OpenAiFlavor flavor) {
+                        boolean nativeToolsEnabled, OpenAiFlavor flavor,
+                        Map<String, Object> chatTemplateKwargs) {
         super(model, maxTokens);
         this.restClient = restClient;
         this.nativeToolsEnabled = nativeToolsEnabled;
         this.flavor = flavor == null ? OpenAiFlavor.STANDARD : flavor;
+        this.chatTemplateKwargs = chatTemplateKwargs;
     }
 
     @Override
@@ -93,12 +103,14 @@ public class OpenAiClient extends AbstractAiClient {
                 .model(effectiveModel)
                 .maxTokens(effectiveMaxTokens)
                 .reasoningEffort(flavor.reasoningEffort())
+                .chatTemplateKwargs(chatTemplateKwargs)
                 .messages(messages)
                 .tools(useNativeTools ? toolPayloads : null)
                 .build();
 
-        log.info("OpenAI chat turn request: model={}, flavor={}, tools={}, history={}",
-                effectiveModel, flavor.getId(), toolPayloads.size(), messages.size());
+        log.info("OpenAI chat turn request: model={}, flavor={}, chat_template_kwargs={}, tools={}, history={}",
+                effectiveModel, flavor.getId(), chatTemplateKwargs,
+                toolPayloads.size(), messages.size());
 
         OpenAiResponse response = executeRequest(request);
         return interpret(request, response);
@@ -206,16 +218,21 @@ public class OpenAiClient extends AbstractAiClient {
                 reason = StopReason.TOOL_USE;
             }
         }
-        long inputTokens = 0L;
-        long outputTokens = 0L;
+        Integer inputTokens = null;
+        Integer outputTokens = null;
         if (response.getUsage() != null) {
             inputTokens = response.getUsage().getPromptTokens();
             outputTokens = response.getUsage().getCompletionTokens();
             log.info("OpenAI chat-with-tools: {} prompt tokens, {} completion tokens, {} tool_call(s)",
                     inputTokens, outputTokens, calls.size());
-            reportUsage(inputTokens, outputTokens, 0L, 0L, request, response);
+            OpenAiResponse.PromptTokensDetails details = response.getUsage().getPromptTokensDetails();
+            reportUsage(validUsageCount(inputTokens), validUsageCount(outputTokens),
+                    details != null ? details.getCacheWriteTokens() : null,
+                    details != null ? details.getCachedTokens() : null, request, response);
         }
-        return new ChatTurn(text, calls, reason, inputTokens, outputTokens);
+        return ChatTurn.withReportedUsage(text, calls, reason,
+                inputTokens == null ? null : inputTokens.longValue(),
+                outputTokens == null ? null : outputTokens.longValue());
     }
 
     private StopReason mapStopReason(String finishReason) {
@@ -230,6 +247,11 @@ public class OpenAiClient extends AbstractAiClient {
         };
     }
 
+    private static Integer validUsageCount(Integer count) {
+        // The legacy audit stores unavailable counters as zero; ChatTurn retains separate presence flags.
+        return count == null || count < 0 ? null : count;
+    }
+
     private String doRequest(String model, int maxTokens,
                              List<OpenAiRequest.Message> messages,
                              List<OpenAiRequest.Tool> tools, String context) {
@@ -237,6 +259,7 @@ public class OpenAiClient extends AbstractAiClient {
                 .model(model)
                 .maxTokens(maxTokens)
                 .reasoningEffort(flavor.reasoningEffort())
+                .chatTemplateKwargs(chatTemplateKwargs)
                 .messages(messages)
                 .tools(tools)
                 .build();
@@ -291,8 +314,11 @@ public class OpenAiClient extends AbstractAiClient {
                     context,
                     response.getUsage().getPromptTokens(),
                     response.getUsage().getCompletionTokens());
-            reportUsage(response.getUsage().getPromptTokens(),
-                    response.getUsage().getCompletionTokens(), 0L, 0L, request, response);
+            OpenAiResponse.PromptTokensDetails details = response.getUsage().getPromptTokensDetails();
+            reportUsage(validUsageCount(response.getUsage().getPromptTokens()),
+                    validUsageCount(response.getUsage().getCompletionTokens()),
+                    details != null ? details.getCacheWriteTokens() : null,
+                    details != null ? details.getCachedTokens() : null, request, response);
         }
 
         return content;

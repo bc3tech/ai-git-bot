@@ -3,8 +3,9 @@ package org.remus.giteabot.agent.issueimpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.remus.giteabot.agent.model.ImplementationPlan;
-import org.remus.giteabot.agent.validation.ToolResult;
+import org.remus.giteabot.agent.tools.model.ToolResult;
 import org.remus.giteabot.config.AgentConfigProperties;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 
 import java.util.List;
 import java.util.Map;
@@ -22,10 +23,10 @@ class AgentPromptBuilderTest {
 
     @Test
     void buildTreeContext_withFiles_formatsTree() {
-        List<Map<String, Object>> tree = List.of(
-                Map.of("type", "blob", "path", "src/Main.java"),
-                Map.of("type", "blob", "path", "README.md"),
-                Map.of("type", "tree", "path", "src")
+        List<RepositoryTreeEntry> tree = List.of(
+                new RepositoryTreeEntry("src/Main.java", RepositoryTreeEntry.Type.FILE),
+                new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE),
+                new RepositoryTreeEntry("src", RepositoryTreeEntry.Type.DIRECTORY)
         );
 
         String context = builder.buildTreeContext(tree);
@@ -55,8 +56,8 @@ class AgentPromptBuilderTest {
         AgentPromptBuilder limitedBuilder = new AgentPromptBuilder(contextConfig);
 
         String context = limitedBuilder.buildTreeContext(List.of(
-                Map.of("type", "blob", "path", "src/Main.java"),
-                Map.of("type", "blob", "path", "src/Other.java")
+                new RepositoryTreeEntry("src/Main.java", RepositoryTreeEntry.Type.FILE),
+                new RepositoryTreeEntry("src/Other.java", RepositoryTreeEntry.Type.FILE)
         ));
 
         assertThat(context).contains("src/Main.java");
@@ -114,19 +115,55 @@ class AgentPromptBuilderTest {
     }
 
     @Test
-    void buildContinuationPrompt_returnsCommentAsIs() {
-        String result = builder.buildContinuationPrompt("Please fix the typo");
-        assertThat(result).isEqualTo("Please fix the typo");
-    }
-
-    @Test
     void buildContinuationPrompt_withIssueComments_includesDiscussionContext() {
-        String result = builder.buildContinuationPrompt("Please continue", "Comment by alice: original clarification");
+        String result = builder.buildContinuationPrompt(null, null,
+                "Please continue", "Comment by alice: original clarification");
 
         assertThat(result).contains("## New User Comment");
         assertThat(result).contains("Please continue");
         assertThat(result).contains("## Current Issue Comments");
         assertThat(result).contains("original clarification");
+    }
+
+    @Test
+    void buildContinuationPrompt_withIssue_statesTheTaskBeforeTheDiscussion() {
+        String result = builder.buildContinuationPrompt(
+                "Add pagination", "Acceptance: page size 20, offset 0-based",
+                "Please continue", "### Comment 1 by alice\nLooks good so far");
+
+        assertThat(result).contains("**Title**: Add pagination");
+        assertThat(result).contains("Acceptance: page size 20, offset 0-based");
+        assertThat(result).contains("Please continue");
+        assertThat(result).contains("Looks good so far");
+        // A prompt that has to be cut must lose discussion, never the task.
+        assertThat(result.indexOf("## Issue")).isLessThan(result.indexOf("## New User Comment"));
+        assertThat(result.indexOf("## New User Comment"))
+                .isLessThan(result.indexOf("## Current Issue Comments"));
+    }
+
+    @Test
+    void buildContinuationPrompt_truncatesALongIssueBodyButKeepsTheComment() {
+        AgentConfigProperties.ContextConfig contextConfig = new AgentConfigProperties.ContextConfig();
+        contextConfig.setMaxSingleIssueCommentChars(20);
+        AgentPromptBuilder limitedBuilder = new AgentPromptBuilder(contextConfig);
+        String longBody = "Specification ".repeat(20);
+
+        String result = limitedBuilder.buildContinuationPrompt(
+                "Add pagination", longBody, "Please continue", "### Comment 1 by alice\nok");
+
+        assertThat(result).contains("...(comment truncated)");
+        assertThat(result).doesNotContain(longBody);
+        assertThat(result).contains("Please continue");
+        assertThat(result).contains("## Current Issue Comments");
+    }
+
+    @Test
+    void buildContinuationPrompt_withoutIssue_keepsTheDiscussionOnlyPrompt() {
+        String result = builder.buildContinuationPrompt(null, null,
+                "Please continue", "### Comment 1 by alice\nok");
+
+        assertThat(result).doesNotContain("## Issue");
+        assertThat(result).startsWith("## New User Comment");
     }
 
     @Test

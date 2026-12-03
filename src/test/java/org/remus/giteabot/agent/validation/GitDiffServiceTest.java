@@ -3,13 +3,15 @@ package org.remus.giteabot.agent.validation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.repository.model.RepositoryCredentials;
+import org.remus.giteabot.agent.validation.model.CommandResult;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.model.HttpCredentials;
+import org.remus.giteabot.repository.model.RepositoryUser;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,7 +26,7 @@ class GitDiffServiceTest {
     private Path origin;
     private Path workspaces;
     private GitDiffService service;
-    private RepositoryApiClient client;
+    private RepositoryPlatform platform;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -36,11 +38,10 @@ class GitDiffServiceTest {
         git("config", "uploadpack.allowAnySHA1InWant", "true");
 
         workspaces = tempDir.resolve("workspaces");
-        service = new GitDiffService(new WorkspaceService(workspaces.toString()));
-        client = mock(RepositoryApiClient.class);
-        when(client.getRepositoryRemote("owner", "repo")).thenReturn(origin.toUri().toString());
-        when(client.getCredentials()).thenReturn(
-                RepositoryCredentials.of("https://git.example.com", "https://git.example.com", "token"));
+        service = new GitDiffService(new WorkspaceService(workspaces.toString(), 60));
+        platform = mock(RepositoryPlatform.class);
+        when(platform.getRepositoryRemote("owner", "repo")).thenReturn(origin.toUri().toString());
+        when(platform.getCredentials()).thenReturn(new HttpCredentials(null, "token"));
     }
 
     @Test
@@ -52,7 +53,7 @@ class GitDiffServiceTest {
         git("mv", "b.txt", "c.txt");
         String head = commit();
 
-        String diff = service.diffCommits(client, "owner", "repo", base, head);
+        String diff = service.diffCommits(platform, "owner", "repo", base, head);
 
         assertThat(diff)
                 .contains("diff --git a/a.txt b/a.txt", "-two", "+changed")
@@ -93,7 +94,7 @@ class GitDiffServiceTest {
         write("README.md", "base\n");
         String head = commit();
 
-        assertThat(service.diffCommits(client, "owner", "repo", "0".repeat(40), head)).isNull();
+        assertThat(service.diffCommits(platform, "owner", "repo", "0".repeat(40), head)).isNull();
         assertNoWorkspaceLeft();
     }
 
@@ -104,8 +105,35 @@ class GitDiffServiceTest {
         Path marker = tempDir.resolve("injected");
         String injected = "--upload-pack=touch '" + marker.toAbsolutePath().toString().replace('\\', '/') + "'";
 
-        assertThat(service.diffCommits(client, "owner", "repo", injected, head)).isNull();
+        assertThat(service.diffCommits(platform, "owner", "repo", injected, head)).isNull();
         assertThat(marker).doesNotExist();
+        assertNoWorkspaceLeft();
+    }
+
+    @Test
+    void diffCommits_returnsNullWithoutAllocatingAWorkspaceWhenProviderResolutionFails() {
+        when(platform.getRepositoryRemote("owner", "repo")).thenThrow(new IllegalStateException("provider down"));
+
+        assertThat(service.diffCommits(platform, "owner", "repo", "a".repeat(40), "b".repeat(40))).isNull();
+        assertThat(workspaces).doesNotExist();
+    }
+
+    @Test
+    void diffCommits_returnsNullAndCleansUpWhenGitInitFails() throws Exception {
+        WorkspaceService failingInit = new WorkspaceService(workspaces.toString(), 60) {
+            @Override
+            Workspace newWorkspace(Path workspaceRoot, RepositoryUser repositoryUser, Consumer<Workspace> onCleanedUp) {
+                return new Workspace(workspaceRoot, repositoryUser, onCleanedUp) {
+                    @Override
+                    CommandResult init() {
+                        return new CommandResult(false, "init failed");
+                    }
+                };
+            }
+        };
+
+        assertThat(new GitDiffService(failingInit).diffCommits(platform, "owner", "repo", "a".repeat(40), "b".repeat(40)))
+                .isNull();
         assertNoWorkspaceLeft();
     }
 
@@ -125,16 +153,7 @@ class GitDiffServiceTest {
         return git("rev-parse", "HEAD").trim();
     }
 
-    private String git(String... args) throws Exception {
-        String[] command = new String[args.length + 1];
-        command[0] = "git";
-        System.arraycopy(args, 0, command, 1, args.length);
-        Process process = new ProcessBuilder(command)
-                .directory(origin.toFile())
-                .redirectErrorStream(true)
-                .start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertThat(process.waitFor()).as(output).isZero();
-        return output;
+    private String git(String... args) throws IOException {
+        return TestGit.run(origin, args);
     }
 }

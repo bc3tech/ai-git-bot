@@ -1,9 +1,14 @@
 package org.remus.giteabot.ai;
 
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.remus.giteabot.ai.anthropic.AnthropicAiClient;
 import org.remus.giteabot.ai.google.GoogleAiClient;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.remus.giteabot.ai.ollama.OllamaClient;
 import org.remus.giteabot.ai.openai.OpenAiClient;
 import org.remus.giteabot.ai.openai.OpenAiFlavor;
@@ -119,7 +124,7 @@ class NativeStopReasonTest {
     private static Stream<Provider> providers() {
         return Stream.of(
                 new Provider("OpenAI-compatible", "/v1/chat/completions",
-                        http -> new OpenAiClient(http, "test-model", 32, true, OpenAiFlavor.STANDARD),
+                        http -> new OpenAiClient(http, "test-model", 32, true, OpenAiFlavor.STANDARD, null),
                         "length", "stop", """
                         {"choices":[{"finish_reason":%s,"message":{"role":"assistant","content":"",
                           "tool_calls":[{"id":"call-1","type":"function",
@@ -130,7 +135,7 @@ class NativeStopReasonTest {
                          "usage":{"prompt_tokens":100,"completion_tokens":32,"total_tokens":132}}
                         """),
                 new Provider("OpenRouter", "/v1/chat/completions",
-                        http -> new OpenRouterClient(http, "test-model", 32, true),
+                        http -> new OpenRouterClient(http, "test-model", 32, true, "AI Git Bot"),
                         "length", "stop", """
                         {"choices":[{"finish_reason":%s,"message":{"role":"assistant","content":"",
                           "tool_calls":[{"id":"call-1","type":"function",
@@ -178,6 +183,7 @@ class NativeStopReasonTest {
         }
 
         @Override
+        @NonNull
         public String toString() {
             return name;
         }

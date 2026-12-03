@@ -4,10 +4,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.remus.giteabot.config.AgentConfigProperties;
-import org.remus.giteabot.prworkflow.e2e.E2eTestFramework;
-import org.remus.giteabot.prworkflow.e2e.PrTestSuite;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestSuite;
+import org.remus.giteabot.prworkflow.e2e.model.E2eTestFramework;
 import org.remus.giteabot.prworkflow.e2e.tools.PrWorkflowToolContext;
 import org.remus.giteabot.prworkflow.e2e.tools.PrWorkflowToolExecutor;
 
@@ -69,15 +69,16 @@ class TestAuthorAgentTest {
                                "title", "Cart")))
                 .withTextTurn("Wrote 2 tests.");
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, plan,null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, plan,null);
 
         assertThat(result.filesWritten()).isEqualTo(2);
         assertThat(result.budgetExhausted()).isFalse();
         assertThat(result.finalAssistantText()).contains("Wrote 2 tests.");
         verify(toolExecutor, times(2)).execute(eq("pr-test-write"), anyMap(), any());
 
-        // The author must advertise *only* pr-test-write to the model.
-        assertThat(ai.invocations().get(0).tools())
+        // With no surface wired the author falls back to its own tools alone — no catalogue tool,
+        // execute-code included, joins it (the surface, not this agent, owns that selection).
+        assertThat(ai.invocations().getFirst().tools())
                 .extracting(ToolDescriptor::name)
                 .containsExactly("pr-test-write");
     }
@@ -86,7 +87,7 @@ class TestAuthorAgentTest {
     void shortCircuitsOnEmptyPlan() {
         StubAiClient ai = new StubAiClient(true);
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, new TestPlan("playwright", List.of(), 1),null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, new TestPlan("playwright", List.of(), 1),null);
 
         assertThat(result.filesWritten()).isZero();
         assertThat(result.budgetExhausted()).isFalse();
@@ -108,7 +109,7 @@ class TestAuthorAgentTest {
                         Map.of("path", "../escape.spec.ts", "content", "x")))
                 .withTextTurn("Done");
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, plan,null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, plan,null);
 
         assertThat(result.filesWritten()).isZero();
     }
@@ -128,12 +129,17 @@ class TestAuthorAgentTest {
         when(toolExecutor.execute(eq("pr-test-write"), anyMap(), any()))
                 .thenReturn("OK: wrote 50 bytes to tests/login.spec.ts (PrTestCase id=1)");
 
-        String narratedJson = "```json\n{\n  \"name\": \"pr-test-write\",\n"
-                + "  \"parameters\": { \"path\": \"tests/login.spec.ts\","
-                + " \"content\": \"// login\" }\n}\n```";
+        String narratedJson = """
+                ```json
+                {
+                  "name": "pr-test-write",
+                  "parameters": { "path": "tests/login.spec.ts",\
+                 "content": "// login" }
+                }
+                ```""";
         StubAiClient ai = new StubAiClient(true).withTextTurn(narratedJson);
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, plan,null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, plan,null);
 
         assertThat(result.filesWritten()).isOne();
         assertThat(result.budgetExhausted()).isFalse();
@@ -180,23 +186,11 @@ class TestAuthorAgentTest {
                 """;
         StubAiClient ai = new StubAiClient(true).withTextTurn(narratedXml);
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, plan, null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, plan, null);
 
         assertThat(result.filesWritten()).isEqualTo(2);
         assertThat(ai.invocations()).hasSize(1);
         verify(toolExecutor, times(2)).execute(eq("pr-test-write"), anyMap(), any());
-    }
-
-    @Test
-    void heuristicRecognisesBothNarratedFormats() {        assertThat(TestAuthorAgent.looksLikeNarratedToolCall(
-                "```json\n{\"name\":\"pr-test-write\",\"parameters\":{...}}\n```")).isTrue();
-        assertThat(TestAuthorAgent.looksLikeNarratedToolCall(
-                "<function_calls><invoke name=\"pr-test-write\">"
-                        + "<parameter name=\"path\">x</parameter></invoke></function_calls>")).isTrue();
-        assertThat(TestAuthorAgent.looksLikeNarratedToolCall(
-                "Sorry, I cannot help with this request.")).isFalse();
-        assertThat(TestAuthorAgent.looksLikeNarratedToolCall(null)).isFalse();
-        assertThat(TestAuthorAgent.looksLikeNarratedToolCall("")).isFalse();
     }
 
     /**
@@ -208,7 +202,7 @@ class TestAuthorAgentTest {
      * <code>{"summary": "...", "runTools": [{"id": "...", "tool": "pr-test-write",
      * "args": ["&lt;path&gt;", "&lt;content&gt;", "&lt;title&gt;"]}]}</code>.
      *
-     * <p>Before the legacy-dispatch path was added to {@code E2eAgentRunner},
+     * <p>Before the legacy-dispatch path was added to {@code WorkflowAgentRunner},
      * this envelope was treated as a terminal text turn and zero files were
      * written even though the model's intent was crystal clear. This test
      * pins the new behaviour: the envelope is parsed, each {@code runTools}
@@ -241,12 +235,12 @@ class TestAuthorAgentTest {
                 ```
                 """;
 
-        // nativeTools=false → E2eAgentRunner resolves to LEGACY mode.
+        // nativeTools=false → WorkflowAgentRunner resolves to LEGACY mode.
         StubAiClient ai = new StubAiClient(false)
                 .withTextTurn(envelope)
                 .withTextTurn("DONE");
 
-        TestAuthorAgent.Result result = agent.write(ai, ctx, plan, null);
+        TestAuthorAgent.Result result = agent.write(ai, null, ctx, plan, null);
 
         assertThat(result.filesWritten()).isEqualTo(2);
         assertThat(result.budgetExhausted()).isFalse();
@@ -257,7 +251,7 @@ class TestAuthorAgentTest {
 
         // Positional args must have been zipped back to named params using the
         // pr-test-write schema (path, content, title — required first).
-        Map<String, Object> first = captor.getAllValues().get(0);
+        Map<String, Object> first = captor.getAllValues().getFirst();
         assertThat(first).containsEntry("path",  "tests/login.spec.ts");
         assertThat(first).containsEntry("title", "Login");
         assertThat((String) first.get("content")).contains("@playwright/test");

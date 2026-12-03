@@ -2,11 +2,15 @@ package org.remus.giteabot.admin;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.repository.GitTransport;
-import org.remus.giteabot.repository.RepositoryType;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.repository.model.GitTransport;
+import org.remus.giteabot.repository.model.RepositoryType;
 
 import java.util.Optional;
 
@@ -45,6 +49,18 @@ class GitIntegrationServiceTest {
     }
 
     @Test
+    void save_trimsUrl() {
+        GitIntegration integration = new GitIntegration();
+        integration.setProviderType(RepositoryType.GITEA);
+        integration.setUrl(" https://gitea.example.com \n");
+        when(gitIntegrationRepository.saveAndFlush(any(GitIntegration.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        GitIntegration result = gitIntegrationService.save(integration, false);
+
+        assertEquals("https://gitea.example.com", result.getUrl());
+    }
+
+    @Test
     void validateSave_rejectsKnownHostsWithoutSingleEndpoint() {
         GitIntegration integration =
                 sshIntegration("|1|abcdefghijklmnop|qrstuvwxyz012345 ssh-ed25519 AAAA");
@@ -64,6 +80,33 @@ class GitIntegrationServiceTest {
         when(encryptionService.encrypt("token")).thenReturn("encrypted");
 
         assertDoesNotThrow(() -> gitIntegrationService.validateSave(integration, false, false));
+    }
+
+    @Test
+    void validateSave_acceptsEncryptedTokenUpToStorageLimit() {
+        // Encrypted Bitbucket tokens (~190 chars plaintext) exceed the former 255-char column.
+        GitIntegration integration = bitbucketIntegration();
+        when(encryptionService.encrypt("bb-token")).thenReturn("e".repeat(1000));
+
+        assertDoesNotThrow(() -> gitIntegrationService.validateSave(integration, false, false));
+    }
+
+    @Test
+    void validateSave_rejectsEncryptedTokenAboveStorageLimit() {
+        GitIntegration integration = bitbucketIntegration();
+        when(encryptionService.encrypt("bb-token")).thenReturn("e".repeat(1001));
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> gitIntegrationService.validateSave(integration, false, false));
+        assertEquals("API token exceeds the storage limit", ex.getMessage());
+    }
+
+    private GitIntegration bitbucketIntegration() {
+        GitIntegration integration = new GitIntegration();
+        integration.setName("bitbucket");
+        integration.setProviderType(RepositoryType.BITBUCKET);
+        integration.setToken("bb-token");
+        return integration;
     }
 
     private GitIntegration sshIntegration(String knownHosts) {

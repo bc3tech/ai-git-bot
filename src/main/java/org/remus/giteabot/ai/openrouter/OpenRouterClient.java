@@ -1,10 +1,10 @@
 package org.remus.giteabot.ai.openrouter;
 
 import org.remus.giteabot.ai.AbstractAiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
@@ -23,22 +23,30 @@ import java.util.List;
 
 /** OpenRouter adapter using the shared chat, audit and agent-history infrastructure. */
 public final class OpenRouterClient extends AbstractAiClient {
+    // App attribution (https://openrouter.ai/docs/app-attribution): the referer is the app's primary identifier in
+    // OpenRouter's request logs, rankings and the /apps directory, so only inference requests carry these fixed values.
+    static final String APP_ATTRIBUTION_REFERER = "https://gitbot.eu/";
+    static final String APP_ATTRIBUTION_CATEGORIES = "programming-app";
     private final RestClient restClient;
     private final boolean nativeToolsEnabled;
     private final OpenRouterRequest.ProviderPreferences providerPreferences;
+    /** Reported as {@code X-OpenRouter-Title}: the application name resolved from the pom {@code <name>}. */
+    private final String applicationName;
 
     /** Creates an adapter for an authenticated, official-host OpenRouter transport. */
-    public OpenRouterClient(RestClient restClient, String model, int maxTokens, boolean nativeToolsEnabled) {
+    public OpenRouterClient(RestClient restClient, String model, int maxTokens, boolean nativeToolsEnabled,
+                            String applicationName) {
         this(restClient, model, maxTokens, nativeToolsEnabled,
-                new OpenRouterRequest.ProviderPreferences(true, false, "deny", false));
+                new OpenRouterRequest.ProviderPreferences(true, false, "deny", false), applicationName);
     }
 
     OpenRouterClient(RestClient restClient, String model, int maxTokens, boolean nativeToolsEnabled,
-                     OpenRouterRequest.ProviderPreferences providerPreferences) {
+                     OpenRouterRequest.ProviderPreferences providerPreferences, String applicationName) {
         super(model, maxTokens);
         this.restClient = restClient;
         this.nativeToolsEnabled = nativeToolsEnabled;
         this.providerPreferences = providerPreferences;
+        this.applicationName = applicationName;
     }
 
     @Override public boolean supportsNativeTools() { return nativeToolsEnabled; }
@@ -75,7 +83,11 @@ public final class OpenRouterClient extends AbstractAiClient {
     private ChatTurn execute(OpenRouterRequest request) {
         OpenRouterResponse response;
         try {
-            response = restClient.post().uri("/v1/chat/completions").body(request)
+            response = restClient.post().uri("/v1/chat/completions")
+                    .header("HTTP-Referer", APP_ATTRIBUTION_REFERER)
+                    .header("X-OpenRouter-Title", applicationName)
+                    .header("X-OpenRouter-Categories", APP_ATTRIBUTION_CATEGORIES)
+                    .body(request)
                     .retrieve().body(OpenRouterResponse.class);
         } catch (RestClientException e) {
             throw sanitizeError(e);
@@ -92,13 +104,18 @@ public final class OpenRouterClient extends AbstractAiClient {
             }
         }
         ChatTurn turn = response.toTurn();
-        if (response.usage() != null) reportUsage(turn.inputTokens(), turn.outputTokens(), 0L, 0L, request, response);
+        if (response.usage() != null) {
+            OpenRouterResponse.PromptTokensDetails details = response.usage().promptTokensDetails();
+            reportUsage(turn.inputTokens(), turn.outputTokens(),
+                    details != null ? details.cacheWriteTokens() : null,
+                    details != null ? details.cachedTokens() : null, request, response);
+        }
         return turn;
     }
 
     private RestClientException completionError(OpenRouterResponse.Error error) {
         if (error != null && error.httpStatus() >= 400 && error.httpStatus() < 600) {
-            return sanitizeError(httpError(HttpStatusCode.valueOf(error.httpStatus()), error.message()));
+            return sanitizeError(httpError(HttpStatusCode.valueOf(error.httpStatus()), error.message(), HttpHeaders.EMPTY));
         }
         return new RestClientException("OpenRouter returned a completion error");
     }
@@ -116,16 +133,30 @@ public final class OpenRouterClient extends AbstractAiClient {
             } else if (isProviderUnavailableError(error)) {
                 category = "provider overloaded";
             }
-            return httpError(http.getStatusCode(), category);
+            return httpError(http.getStatusCode(), category, retryAfterOnly(http.getResponseHeaders()));
         }
         return new RestClientException("OpenRouter request failed");
     }
 
-    private RestClientResponseException httpError(HttpStatusCode status, String description) {
+    private RestClientResponseException httpError(HttpStatusCode status, String description, HttpHeaders headers) {
         byte[] body = description == null ? new byte[0] : description.getBytes(StandardCharsets.UTF_8);
         String message = "OpenRouter request failed (HTTP " + status.value() + ")";
         return status.is4xxClientError()
-                ? HttpClientErrorException.create(message, status, "", HttpHeaders.EMPTY, body, StandardCharsets.UTF_8)
-                : HttpServerErrorException.create(message, status, "", HttpHeaders.EMPTY, body, StandardCharsets.UTF_8);
+                ? HttpClientErrorException.create(message, status, "", headers, body, StandardCharsets.UTF_8)
+                : HttpServerErrorException.create(message, status, "", headers, body, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The one response header a sanitized error keeps: {@code Retry-After} tells
+     * {@link org.remus.giteabot.ai.RetryAiClient} when to try again and carries no account data.
+     */
+    private static HttpHeaders retryAfterOnly(HttpHeaders headers) {
+        String retryAfter = headers == null ? null : headers.getFirst(HttpHeaders.RETRY_AFTER);
+        if (retryAfter == null) {
+            return HttpHeaders.EMPTY;
+        }
+        HttpHeaders kept = new HttpHeaders();
+        kept.set(HttpHeaders.RETRY_AFTER, retryAfter);
+        return kept;
     }
 }

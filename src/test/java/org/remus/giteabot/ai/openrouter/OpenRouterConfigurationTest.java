@@ -1,5 +1,6 @@
 package org.remus.giteabot.ai.openrouter;
 
+import org.remus.giteabot.ai.model.AiProviderType;
 import com.sun.net.httpserver.HttpServer;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,18 +11,24 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.admin.AiIntegration;
 import org.remus.giteabot.admin.AiIntegrationConcurrencyLimiter;
 import org.remus.giteabot.admin.AiIntegrationRepository;
 import org.remus.giteabot.admin.AiIntegrationService;
 import org.remus.giteabot.admin.EncryptionService;
+import org.remus.giteabot.admin.entity.AiIntegration;
 import org.remus.giteabot.ai.AiProviderRegistry;
+import org.remus.giteabot.config.ApplicationName;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
 import org.springframework.boot.http.client.HttpClientSettings;
 import org.springframework.boot.http.client.HttpRedirects;
+import org.springframework.boot.info.BuildProperties;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.ClientHttpRequestFactory;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
@@ -36,6 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.headerDoesNotExist;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
@@ -54,7 +62,8 @@ class OpenRouterConfigurationTest {
         RestClient.Builder http = RestClient.builder();
         when(builders.getObject()).thenReturn(http);
         service = new AiIntegrationService(repository, encryption,
-                new AiProviderRegistry(List.of(new OpenRouterProviderMetadata(builders, HttpClientSettings.defaults()))),
+                new AiProviderRegistry(List.of(new OpenRouterProviderMetadata(builders, ClientHttpRequestFactoryBuilder.detect(),
+                        HttpClientSettings.defaults(), applicationName()))),
                 concurrencyLimiter);
         server = MockRestServiceServer.bindTo(http).build();
     }
@@ -78,6 +87,38 @@ class OpenRouterConfigurationTest {
         assertThat(saved.getApiUrl()).isEqualTo(region.getApiRoot());
         assertThat(saved.getApiKey()).isEqualTo("encrypted-key");
         verify(encryption).encrypt("test-key");
+        server.verify();
+    }
+
+    /**
+     * OpenRouter builds its own request factory (it must not follow redirects), but from the
+     * application's builder, so it gets the configured connection pool like every other client.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void buildsItsRequestFactoryFromTheApplicationsBuilder() {
+        ClientHttpRequestFactoryBuilder<ClientHttpRequestFactory> applicationBuilder =
+                mock(ClientHttpRequestFactoryBuilder.class);
+        when(applicationBuilder.build(any(HttpClientSettings.class))).thenReturn(new SimpleClientHttpRequestFactory());
+
+        new OpenRouterProviderMetadata(builders, applicationBuilder, HttpClientSettings.defaults(), applicationName());
+
+        verify(applicationBuilder).build(any(HttpClientSettings.class));
+    }
+
+    @Test
+    void keyCheckRequestsCarryNoAppAttribution() {
+        server.expect(requestTo("https://openrouter.ai/api/v1/key"))
+                .andExpect(headerDoesNotExist("HTTP-Referer"))
+                .andExpect(headerDoesNotExist("X-OpenRouter-Title"))
+                .andRespond(withSuccess("""
+                        {"data":{"is_management_key":false,"is_provisioning_key":false,
+                         "allowed_data_regions":["global","europe","us"]}}
+                        """, MediaType.APPLICATION_JSON));
+        when(encryption.encrypt("test-key")).thenReturn("encrypted-key");
+        when(repository.save(any())).thenAnswer(call -> call.getArgument(0));
+
+        assertThat(service.save(integration()).getApiKey()).isEqualTo("encrypted-key");
         server.verify();
     }
 
@@ -286,8 +327,8 @@ class OpenRouterConfigurationTest {
         try {
             ObjectProvider<RestClient.Builder> builders = mock(ObjectProvider.class);
             when(builders.getObject()).thenReturn(RestClient.builder());
-            var provider = new OpenRouterProviderMetadata(builders,
-                    HttpClientSettings.defaults().withRedirects(HttpRedirects.FOLLOW));
+            var provider = new OpenRouterProviderMetadata(builders, ClientHttpRequestFactoryBuilder.detect(),
+                    HttpClientSettings.defaults().withRedirects(HttpRedirects.FOLLOW), applicationName());
             var client = provider.buildRestClient(integration(), "test-key");
 
             // Use an absolute local URI to exercise the real transport without contacting OpenRouter.
@@ -303,24 +344,14 @@ class OpenRouterConfigurationTest {
     private static final int OPENROUTER_MIGRATION_VERSION = 56;
 
     /** Highest migration version available on this checkout below the OpenRouter migration. */
-    private static String baselineBeforeOpenRouter() throws Exception {
-        try (var files = java.nio.file.Files.list(java.nio.file.Path.of("src/main/resources/db/migration/h2"))) {
-            return files.map(path -> path.getFileName().toString())
-                    .map(name -> name.replaceFirst("^V(\\d+)__.*", "$1"))
-                    .map(Integer::parseInt)
-                    .filter(version -> version < OPENROUTER_MIGRATION_VERSION)
-                    .max(Integer::compareTo)
-                    .orElseThrow()
-                    .toString();
-        }
-    }
+    private static final int BEFORE_OPENROUTER_MIGRATION_VERSION = 55;
 
     @Test
     void migrationAddsDefaultsWithoutChangingExistingProviderCredentials() throws Exception {
         String url = "jdbc:h2:mem:openrouter-upgrade;DB_CLOSE_DELAY=-1";
         var flyway = Flyway.configure().dataSource(url, "sa", "")
                 .locations("classpath:db/migration/h2");
-        flyway.target(baselineBeforeOpenRouter()).load().migrate();
+        flyway.target(BEFORE_OPENROUTER_MIGRATION_VERSION+"").load().migrate();
         try (var connection = DriverManager.getConnection(url, "sa", "");
              var statement = connection.createStatement()) {
             statement.execute("""
@@ -349,7 +380,7 @@ class OpenRouterConfigurationTest {
         String url = "jdbc:h2:mem:openrouter-partial-" + existingColumns + ";DB_CLOSE_DELAY=-1";
         var flyway = Flyway.configure().dataSource(url, "sa", "")
                 .locations("classpath:db/migration/h2");
-        flyway.target(baselineBeforeOpenRouter()).load().migrate();
+        flyway.target(BEFORE_OPENROUTER_MIGRATION_VERSION+"").load().migrate();
         try (var connection = DriverManager.getConnection(url, "sa", "");
              var statement = connection.createStatement()) {
             if ((existingColumns & 1) != 0) {
@@ -402,9 +433,14 @@ class OpenRouterConfigurationTest {
         assertThat(flyway.load().migrate().migrationsExecuted).isZero();
     }
 
+    /** The name falls back to the product name without a generated build info. */
+    private static ApplicationName applicationName() {
+        return new ApplicationName(new StaticListableBeanFactory().getBeanProvider(BuildProperties.class));
+    }
+
     private static AiIntegration integration() {
         AiIntegration integration = new AiIntegration();
-        integration.setProviderType("openrouter");
+        integration.setProviderType(AiProviderType.OPENROUTER);
         integration.setName("OpenRouter test");
         integration.setModel("author/test-model");
         integration.setApiUrl("https://untrusted.example");

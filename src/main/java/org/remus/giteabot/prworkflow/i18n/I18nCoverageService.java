@@ -1,24 +1,28 @@
 package org.remus.giteabot.prworkflow.i18n;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.agent.shared.BranchRefs;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.PrPayloadHydrator;
 import org.remus.giteabot.prworkflow.WorkflowCancelledException;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.WorkflowToolSurface;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
+import org.remus.giteabot.util.GlobSet;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Core business logic of the i18n-coverage workflow. Not a Spring singleton —
@@ -41,25 +45,39 @@ import java.util.Map;
  * live workspace diff.</p>
  */
 @Slf4j
-@RequiredArgsConstructor
 public class I18nCoverageService {
 
     static final int MAX_DIFF_CHARS_FOR_CONTEXT = 40_000;
     static final int MAX_LOCALE_FILE_CHARS = 40_000;
     static final int MAX_LOCALE_CONTEXT_CHARS = 160_000;
 
-    private static final String GIT_AUTHOR_NAME = "AI Agent";
-    private static final String GIT_AUTHOR_EMAIL = "ai-agent@bot.local";
-
+    private final RepositoryPlatform repositoryPlatform;
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final SystemPrompt systemPrompt;
     private final WorkspaceService workspaceService;
     private final I18nCoverageAgent agent;
+    /** Builds the run's tool surface (own tools + the bot's selected read-only catalogue tools). */
+    private final WorkflowToolSurfaceFactory surfaceFactory;
+
+    public I18nCoverageService(RepositoryPlatform repositoryPlatform,
+                               AiClient aiClient,
+                               SystemPrompt systemPrompt,
+                               WorkspaceService workspaceService,
+                               I18nCoverageAgent agent,
+                               WorkflowToolSurfaceFactory surfaceFactory) {
+        this.repositoryPlatform = repositoryPlatform;
+        this.repositoryClient = repositoryPlatform.getClient();
+        this.aiClient = aiClient;
+        this.systemPrompt = systemPrompt;
+        this.workspaceService = workspaceService;
+        this.agent = agent;
+        this.surfaceFactory = surfaceFactory;
+    }
 
     /** Inputs resolved from the workflow params by {@link I18nCoverageWorkflow}. */
     public record Request(PrWorkflowContext context,
-                          List<String> includePatterns,
+                          GlobSet includeGlobs,
                           String baselineLocale,
                           int maxToolRounds,
                           SuiteLifecycleMode lifecycleMode,
@@ -80,17 +98,17 @@ public class I18nCoverageService {
         WebhookPayload payload = context.payload();
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
-        long prNumber = resolvePrNumber(payload);
+        long prNumber = PrPayloadHydrator.resolvePrNumberOrZero(payload);
         String prTitle = payload.getPullRequest() == null ? null : payload.getPullRequest().getTitle();
         String prBody = payload.getPullRequest() == null ? null : payload.getPullRequest().getBody();
 
-        if (request.includePatterns().isEmpty()) {
+        if (request.includeGlobs().isEmpty()) {
             postComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderSkipped(prNumber,
                     "no i18n include patterns are configured — nothing is in scope."));
             return Result.skipped("No include patterns configured");
         }
 
-        String headBranch = resolveHeadBranch(payload, owner, repo, prNumber);
+        String headBranch = PrPayloadHydrator.resolveHeadBranch(repositoryClient, payload, owner, repo, prNumber);
         if (headBranch == null) {
             // Never fall back to the default branch: this workflow clones the head
             // branch and (in commit/offer modes) pushes to it.
@@ -102,7 +120,6 @@ public class I18nCoverageService {
             return Result.skipped("Unresolved PR head branch");
         }
 
-        Path workspace = null;
         try {
             if (request.lifecycleMode() == SuiteLifecycleMode.OFFER_AS_PR
                     && workspaceService.isAuthoritativePullRequestFromFork(
@@ -113,76 +130,79 @@ public class I18nCoverageService {
             }
             context.requireActive("before preparing i18n-coverage workspace");
             WorkspaceResult ws = request.lifecycleMode() == SuiteLifecycleMode.COMMIT_TO_PR
-                    ? workspaceService.prepareWritablePullRequestWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber)
+                    ? workspaceService.preparePullRequestWorkspace(
+                            repositoryPlatform, owner, repo, headBranch, prNumber,
+                            PullRequestWorkspaceMode.PUSH_BACK)
                     : workspaceService.prepareWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber);
+                            repositoryPlatform, owner, repo, headBranch, prNumber);
             if (!ws.success()) {
                 postComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderFailed(prNumber,
                         "failed to prepare workspace: " + ws.error()));
                 return Result.failed("Workspace preparation failed");
             }
-            workspace = ws.workspacePath();
+            try (Workspace workspace = ws.workspace()) {
+                postComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderStarting(
+                        prNumber, request.includeGlobs().patterns(), request.baselineLocale(), request.lifecycleMode()));
+                context.appendStep("i18n-coverage-start",
+                        "Checking translation coverage (patterns=" + request.includeGlobs()
+                                + ", baseline=" + request.baselineLocale()
+                                + ", lifecycle=" + request.lifecycleMode().key() + ")");
 
-            postComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderStarting(
-                    prNumber, request.includePatterns(), request.baselineLocale(), request.lifecycleMode()));
-            context.appendStep("i18n-coverage-start",
-                    "Checking translation coverage (patterns=" + request.includePatterns()
-                            + ", baseline=" + request.baselineLocale()
-                            + ", lifecycle=" + request.lifecycleMode().key() + ")");
+                // ---- Detection: scan the whole checkout, diff each locale against the baseline.
+                I18nCoverageDetector.Report report = I18nCoverageDetector.detect(
+                        workspace.path(), request.includeGlobs(), request.baselineLocale());
+                context.appendStep("i18n-coverage-detect",
+                        report.hasGaps()
+                                ? report.totalMissingKeys() + " missing / " + report.totalStaleKeys()
+                                        + " stale key(s) across " + report.affectedLocaleFileCount() + " locale file(s)"
+                                : "No coverage gaps detected");
 
-            // ---- Detection: scan the whole checkout, diff each locale against the baseline.
-            I18nCoverageDetector.Report report = I18nCoverageDetector.detect(
-                    workspace, request.includePatterns(), request.baselineLocale());
-            context.appendStep("i18n-coverage-detect",
-                    report.hasGaps()
-                            ? report.totalMissingKeys() + " missing / " + report.totalStaleKeys()
-                                    + " stale key(s) across " + report.affectedLocaleFileCount() + " locale file(s)"
-                            : "No coverage gaps detected");
+                if (!report.hasGaps()) {
+                    postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
+                            prNumber, null, report, false, null,
+                            "All in-scope locale files are already in sync with the baseline."));
+                    return Result.success("No translation coverage gaps detected");
+                }
 
-            if (!report.hasGaps()) {
-                postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
-                        prNumber, null, report, false, null,
-                        "All in-scope locale files are already in sync with the baseline."));
-                return Result.success("No translation coverage gaps detected");
+                I18nCoverageToolContext toolContext =
+                        new I18nCoverageToolContext(workspace.path(), request.includeGlobs());
+                String diff = repositoryClient.getPullRequestDiff(owner, repo, prNumber);
+                String kickoff = buildKickoffMessage(workspace.path(), request, prTitle, prBody, diff, report);
+                WorkflowToolSurface surface = surfaceFactory.create(request.context().bot(), repositoryClient,
+                        I18nCoverageAgent.WORKFLOW_TOOLS, owner, repo, prNumber, workspace);
+
+                context.requireActive("before running i18n-coverage agent");
+                I18nCoverageAgent.Result authored = agent.generate(
+                        aiClient, surface, toolContext, kickoff, systemPrompt,
+                        request.includeGlobs().patterns(), request.baselineLocale(), request.maxToolRounds());
+
+                if (!toolContext.touchedAnything()) {
+                    postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
+                            prNumber, toolContext, report, false, null, authored.finalAssistantText()));
+                    context.appendStep("i18n-coverage-agent", "Agent produced no translation changes");
+                    return Result.success("No translation changes applied");
+                }
+                context.appendStep("i18n-coverage-agent",
+                        "Applied " + toolContext.changeCount() + " translation change(s)");
+
+                // Pre-commit guard (defence-in-depth behind the write-time guard):
+                // re-verify every changed file is inside the configured i18n scope.
+                List<String> offending = workspace.listChangedFiles().stream()
+                        .filter(p -> !I18nPathGuard.isAllowedI18nPath(request.includeGlobs(), p))
+                        .toList();
+                if (!offending.isEmpty()) {
+                    log.warn("Aborting i18n-coverage commit for PR #{}: changed files outside i18n "
+                            + "scope {}: {}", prNumber, request.includeGlobs(), offending);
+                    postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderFailed(prNumber,
+                            "the agent touched files outside the configured i18n scope "
+                                    + "(" + offending + ") — no changes were committed."));
+                    context.appendStep("i18n-coverage-commit", "Aborted — out-of-scope files: " + offending);
+                    return Result.failed("Out-of-scope files changed");
+                }
+
+                return applyLifecycle(context, owner, repo, prNumber, headBranch, workspace, request,
+                        toolContext, report);
             }
-
-            I18nCoverageToolContext toolContext =
-                    new I18nCoverageToolContext(workspace, request.includePatterns());
-            String diff = repositoryClient.getPullRequestDiff(owner, repo, prNumber);
-            String kickoff = buildKickoffMessage(workspace, request, prTitle, prBody, diff, report);
-
-            context.requireActive("before running i18n-coverage agent");
-            I18nCoverageAgent.Result authored = agent.generate(
-                    aiClient, toolContext, kickoff, systemPrompt,
-                    request.includePatterns(), request.baselineLocale(), request.maxToolRounds());
-
-            if (!toolContext.touchedAnything()) {
-                postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
-                        prNumber, toolContext, report, false, null, authored.finalAssistantText()));
-                context.appendStep("i18n-coverage-agent", "Agent produced no translation changes");
-                return Result.success("No translation changes applied");
-            }
-            context.appendStep("i18n-coverage-agent",
-                    "Applied " + toolContext.changeCount() + " translation change(s)");
-
-            // Pre-commit guard (defence-in-depth behind the write-time guard):
-            // re-verify every changed file is inside the configured i18n scope.
-            List<String> offending = workspaceService.listChangedFiles(workspace).stream()
-                    .filter(p -> !I18nPathGuard.isAllowedI18nPath(request.includePatterns(), p))
-                    .toList();
-            if (!offending.isEmpty()) {
-                log.warn("Aborting i18n-coverage commit for PR #{}: changed files outside i18n "
-                        + "scope {}: {}", prNumber, request.includePatterns(), offending);
-                postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderFailed(prNumber,
-                        "the agent touched files outside the configured i18n scope "
-                                + "(" + offending + ") — no changes were committed."));
-                context.appendStep("i18n-coverage-commit", "Aborted — out-of-scope files: " + offending);
-                return Result.failed("Out-of-scope files changed");
-            }
-
-            return applyLifecycle(context, owner, repo, prNumber, headBranch, workspace, request,
-                    toolContext, report);
         } catch (WorkflowCancelledException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -191,15 +211,11 @@ public class I18nCoverageService {
             postComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderFailed(prNumber,
                     "unexpected error: " + e.getMessage()));
             return Result.failed(e.getMessage());
-        } finally {
-            if (workspace != null) {
-                workspaceService.cleanupWorkspace(workspace);
-            }
         }
     }
 
     private Result applyLifecycle(PrWorkflowContext context, String owner, String repo, long prNumber,
-                                  String headBranch, Path workspace, Request request,
+                                  String headBranch, Workspace workspace, Request request,
                                   I18nCoverageToolContext toolContext, I18nCoverageDetector.Report report) {
         SuiteLifecycleMode mode = request.lifecycleMode();
 
@@ -215,17 +231,15 @@ public class I18nCoverageService {
 
         if (mode == SuiteLifecycleMode.OFFER_AS_PR) {
             String workBranch = "ai-i18n/pr-" + prNumber + "-" + System.currentTimeMillis();
-            boolean pushed = workspaceService.commitAndPush(workspace, workBranch,
-                    "i18n: sync translation coverage for PR #" + prNumber,
-                    GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, true);
+            boolean pushed = workspace.commitAndPush(workBranch,
+                    "i18n: sync translation coverage for PR #" + prNumber, true);
             if (!pushed) {
                 postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
                         prNumber, toolContext, report, false, null, null));
                 context.appendStep("i18n-coverage-commit", "commit/push failed for branch " + workBranch);
                 return Result.failed("git commit/push failed");
             }
-            String target = "(follow-up PR against `" + headBranch + "`)";
-            Long followUp = null;
+            Long followUp;
             try {
                 followUp = repositoryClient.createPullRequest(owner, repo,
                         "Sync translation coverage for PR #" + prNumber,
@@ -239,18 +253,17 @@ public class I18nCoverageService {
                 context.appendStep("i18n-coverage-commit", "follow-up PR creation returned no PR number");
                 return Result.failed("follow-up PR creation failed");
             }
-            target = "(follow-up PR #" + followUp + " against `" + headBranch + "`)";
+            String target = "(follow-up PR #" + followUp + " against `" + headBranch + "`)";
             postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
                     prNumber, toolContext, report, true, target, null));
             context.appendStep("i18n-coverage-commit",
-                    "offer-as-pr — pushed " + workBranch + (followUp == null ? "" : (", opened PR #" + followUp)));
+                    "offer-as-pr — pushed " + workBranch + ", opened PR #" + followUp);
             return Result.success(toolContext.changeCount() + " translation change(s) offered as a follow-up PR");
         }
 
         // COMMIT_TO_PR (default): commit straight onto the PR head branch.
-        boolean committed = workspaceService.commitAndPush(workspace, headBranch,
-                "i18n: sync translation coverage for PR #" + prNumber,
-                GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, false);
+        boolean committed = workspace.commitAndPush(headBranch,
+                "i18n: sync translation coverage for PR #" + prNumber, false);
         postReviewComment(owner, repo, prNumber, I18nCoverageSummaryRenderer.renderCompletion(
                 prNumber, toolContext, report, committed,
                 committed ? "and committed to `" + headBranch + "`" : null, null));
@@ -380,50 +393,6 @@ public class I18nCoverageService {
             sb.append("    (could not read file: ").append(e.getMessage()).append(")\n");
             return budget;
         }
-    }
-
-    /**
-     * Resolves the PR head branch to clone/commit against. Prefers the webhook
-     * payload; when the head ref is missing it re-fetches it from the provider
-     * API. Returns {@code null} when the head branch cannot be determined —
-     * callers MUST skip rather than substitute the repository default branch.
-     */
-    private String resolveHeadBranch(WebhookPayload payload, String owner, String repo, long prNumber) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getHead() != null
-                && payload.getPullRequest().getHead().getRef() != null
-                && !payload.getPullRequest().getHead().getRef().isBlank()) {
-            return BranchRefs.normalize(payload.getPullRequest().getHead().getRef());
-        }
-        return fetchHeadBranchFromApi(owner, repo, prNumber);
-    }
-
-    @SuppressWarnings("unchecked")
-    private String fetchHeadBranchFromApi(String owner, String repo, long prNumber) {
-        if (prNumber <= 0) {
-            return null;
-        }
-        try {
-            Map<String, Object> pr = repositoryClient.getPullRequestDetails(owner, repo, prNumber);
-            if (pr != null && pr.get("head") instanceof Map<?, ?> head
-                    && ((Map<String, Object>) head).get("ref") instanceof String ref
-                    && !ref.isBlank()) {
-                return BranchRefs.normalize(ref);
-            }
-        } catch (RuntimeException e) {
-            log.debug("i18n-coverage: getPullRequestDetails failed for {}/{}#{}: {}",
-                    owner, repo, prNumber, e.getMessage());
-        }
-        return null;
-    }
-
-    private long resolvePrNumber(WebhookPayload payload) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getNumber() != null) {
-            return payload.getPullRequest().getNumber();
-        }
-        if (payload.getIssue() != null && payload.getIssue().getNumber() != null) {
-            return payload.getIssue().getNumber();
-        }
-        return payload.getNumber() == null ? 0L : payload.getNumber();
     }
 
     private void postComment(String owner, String repo, long prNumber, String body) {

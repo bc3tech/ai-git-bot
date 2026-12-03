@@ -6,31 +6,36 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.session.entity.AgentSession;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
 import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.config.PromptService;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.mcp.McpToolDefinition;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyInt;
@@ -52,20 +57,22 @@ import static org.mockito.Mockito.when;
 class IssueImplementationServiceTest {
 
     @Mock private RepositoryApiClient repositoryClient;
+    private RepositoryPlatform repositoryPlatform;
     @Mock private AiClient aiClient;
     @Mock private PromptService promptService;
     @Mock private AgentSessionService sessionService;
     @Mock private ToolExecutionService toolExecutionService;
     @Mock private WorkspaceService workspaceService;
+    @Mock private Workspace workspace;
     @Mock private McpOrchestrationService mcpOrchestrationService;
     private org.remus.giteabot.agent.tools.ToolCatalog toolCatalog;
 
     private IssueImplementationService service;
 
-    private static final Path FAKE_WORKSPACE = Path.of("/tmp/test-workspace");
 
     @BeforeEach
     void setUp() {
+        repositoryPlatform = TestPlatforms.of(repositoryClient);
         // This legacy-only fixture keeps its String scripts through the default typed fallback.
         lenient().when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
                 .thenCallRealMethod();
@@ -77,10 +84,10 @@ class IssueImplementationServiceTest {
         // TES is mocked only for execution methods.
         toolCatalog = new org.remus.giteabot.agent.tools.ToolCatalog(agentConfig);
         IssueImplementationContext context = new IssueImplementationContext(
-                repositoryClient, aiClient, null, null, null, null, McpToolCatalog.empty(), null, 200_000);
+                repositoryPlatform, aiClient, null, null, null, McpToolCatalog.empty(), null, 200_000);
         service = new IssueImplementationService(context, collaborators(agentConfig));
 
-        lenient().when(workspaceService.hasUncommittedChanges(any())).thenReturn(true);
+        lenient().when(workspace.hasUncommittedChanges()).thenReturn(true);
         // createSession returns a managed entity with an id in production; stub it
         // so the AgentRunContext carries a non-null, identified session.
         lenient().when(sessionService.createSession(anyString(), anyString(), any(), anyString()))
@@ -100,15 +107,15 @@ class IssueImplementationServiceTest {
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(repositoryClient.getIssueComments("testowner", "testrepo", 42L))
                 .thenReturn(List.of(
                         Map.of("body", "Please keep backward compatibility", "user", Map.of("login", "alice")),
                         Map.of("body", "Also add a migration note", "user", Map.of("login", "bob"))));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         // AI implementation response with write-file + mvn (single loop call now —
         // the previous "Step 1: which files do you need?" pre-loop turn was folded
@@ -129,13 +136,13 @@ class IssueImplementationServiceTest {
                 .thenReturn(implResponse);
 
         // write-file is a file tool → executeFileTool
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written: src/Feature.java", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"))).thenReturn(1L);
@@ -144,21 +151,21 @@ class IssueImplementationServiceTest {
 
         // Workspace cloned once
         verify(workspaceService).prepareWorkspace(
-                eq(repositoryClient), eq("testowner"), eq("testrepo"), eq("main"), isNull());
+                eq(repositoryPlatform), eq("testowner"), eq("testrepo"), eq("main"), isNull());
         // write-file executed
-        verify(toolExecutionService).executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"),
+        verify(toolExecutionService).executeFileTool(eq(workspace), eq("write-file"),
                 eq(List.of("src/Feature.java", "public class Feature {}")));
         // mvn compile executed
-        verify(toolExecutionService).executeTool(eq(FAKE_WORKSPACE), eq("mvn"),
+        verify(toolExecutionService).executeTool(eq(workspace), eq("mvn"),
                 eq(List.of("compile", "-q", "-B")));
         // Committed and pushed
-        verify(workspaceService).commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true));
+        verify(workspace).commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true));
         // PR created
         verify(repositoryClient).createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"));
         // workspace cleaned up
-        verify(workspaceService).cleanupWorkspace(FAKE_WORKSPACE);
+        verify(workspace).close();
         // at least 2 comments posted
         verify(repositoryClient, atLeast(2)).postIssueComment(eq("testowner"), eq("testrepo"), eq(42L), anyString());
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
@@ -169,22 +176,64 @@ class IssueImplementationServiceTest {
 
     @Test
     void handleIssueAssigned_excludesBotAuthoredIssueCommentsFromPromptContext() {
-        IssueImplementationService serviceWithBotUsername = createServiceWithBotUsername("ai_bot");
+        // The bot's comments are recognised by the id of the account the platform reports.
+        when(repositoryClient.getAuthenticatedUser(any()))
+                .thenReturn(new org.remus.giteabot.repository.model.RepositoryUser("7", "ai_bot", null, null));
+
+        String prompt = implementationPromptFor(List.of(
+                Map.of("body", "🤖 **AI Agent**: I've been assigned to this issue.",
+                        "user", Map.of("id", 7, "login", "ai_bot")),
+                Map.of("body", "Human clarification that must be implemented",
+                        "user", Map.of("id", 8, "login", "alice"))));
+
+        assertThat(prompt).contains("Human clarification that must be implemented");
+        assertThat(prompt).doesNotContain("I've been assigned to this issue");
+    }
+
+    @Test
+    void handleIssueAssigned_excludesBotAuthoredIssueCommentsByBitbucketAccountId() {
+        // Bitbucket's user objects carry the account_id (the account's RepositoryUser id) next to a uuid.
+        when(repositoryClient.getAuthenticatedUser(any()))
+                .thenReturn(new org.remus.giteabot.repository.model.RepositoryUser(
+                        "557058:bot", "bot@example.com", null, null));
+
+        String prompt = implementationPromptFor(List.of(
+                Map.of("body", "🤖 **AI Agent**: I've been assigned to this issue.",
+                        "user", Map.of("uuid", "{bot-uuid}", "account_id", "557058:bot")),
+                Map.of("body", "Human clarification that must be implemented",
+                        "user", Map.of("uuid", "{alice-uuid}", "account_id", "557058:alice"))));
+
+        assertThat(prompt).contains("Human clarification that must be implemented");
+        assertThat(prompt).doesNotContain("I've been assigned to this issue");
+    }
+
+    @Test
+    void handleIssueAssigned_unresolvableBotAccount_keepsAllIssueComments() {
+        when(repositoryClient.getAuthenticatedUser(any())).thenThrow(new IllegalStateException("provider down"));
+
+        String prompt = implementationPromptFor(List.of(
+                Map.of("body", "🤖 **AI Agent**: I've been assigned to this issue.",
+                        "user", Map.of("id", 7, "login", "ai_bot")),
+                Map.of("body", "Human clarification that must be implemented",
+                        "user", Map.of("id", 8, "login", "alice"))));
+
+        // Without the bot's id nothing can be told apart, so the issue's context stays complete.
+        assertThat(prompt).contains("Human clarification that must be implemented");
+        assertThat(prompt).contains("I've been assigned to this issue");
+    }
+
+    /** Runs a successful implementation of issue #42 with {@code issueComments} and returns the first prompt. */
+    private String implementationPromptFor(List<Map<String, Object>> issueComments) {
         WebhookPayload payload = createIssuePayload();
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
-        when(repositoryClient.getIssueComments("testowner", "testrepo", 42L))
-                .thenReturn(List.of(
-                        Map.of("body", "🤖 **AI Agent**: I've been assigned to this issue.",
-                                "user", Map.of("login", "ai_bot")),
-                        Map.of("body", "Human clarification that must be implemented",
-                                "user", Map.of("login", "alice"))));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
+        when(repositoryClient.getIssueComments("testowner", "testrepo", 42L)).thenReturn(issueComments);
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String implResponse = """
                 ```json
@@ -199,22 +248,21 @@ class IssueImplementationServiceTest {
                 """;
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenReturn(implResponse);
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"))).thenReturn(1L);
 
-        serviceWithBotUsername.handleIssueAssigned(payload);
+        service.handleIssueAssigned(payload);
 
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
         verify(aiClient, times(1)).chat(anyList(), promptCaptor.capture(), anyString(), isNull(), anyInt());
-        assertThat(promptCaptor.getAllValues().getFirst()).contains("Human clarification that must be implemented");
-        assertThat(promptCaptor.getAllValues().getFirst()).doesNotContain("I've been assigned to this issue");
+        return promptCaptor.getAllValues().getFirst();
     }
 
     @Test
@@ -223,11 +271,11 @@ class IssueImplementationServiceTest {
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String failedPatchResponse = """
                 ```json
@@ -254,27 +302,27 @@ class IssueImplementationServiceTest {
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenReturn(failedPatchResponse, fixedWriteResponse);
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("patch-file"), anyList()))
                 .thenReturn(new ToolResult(false, 1, "", "patch-file: search text not found in file: README.md"));
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written: README.md", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"))).thenReturn(1L);
 
         service.handleIssueAssigned(payload);
 
-        verify(toolExecutionService).executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"),
+        verify(toolExecutionService).executeFileTool(eq(workspace), eq("patch-file"),
                 eq(List.of("README.md", "missing", "replacement")));
-        verify(toolExecutionService).executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"),
+        verify(toolExecutionService).executeFileTool(eq(workspace), eq("write-file"),
                 eq(List.of("README.md", "updated")));
-        verify(workspaceService, times(1)).commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true));
+        verify(workspace, times(1)).commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true));
         verify(repositoryClient).createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"));
     }
@@ -284,7 +332,7 @@ class IssueImplementationServiceTest {
         WebhookPayload payload = createIssuePayload();
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), any(), any(), any(), any()))
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), any(), any(), any(), any()))
                 .thenReturn(WorkspaceResult.failure("git clone failed"));
 
         service.handleIssueAssigned(payload);
@@ -295,20 +343,22 @@ class IssueImplementationServiceTest {
     }
 
     @Test
-    void handleIssueAssigned_unhandledFailure_postsUnifiedInternalErrorComment() {
+    void handleIssueAssigned_unhandledFailure_postsUnifiedInternalErrorCommentAndFails() {
         WebhookPayload payload = createIssuePayload();
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenThrow(new RuntimeException("simulated coding failure"));
 
-        service.handleIssueAssigned(payload);
+        // The failure is passed on, so the workflow run is recorded as failed.
+        assertThatThrownBy(() -> service.handleIssueAssigned(payload))
+                .hasMessage("simulated coding failure");
 
         verify(repositoryClient, atLeastOnce()).postIssueComment(eq("testowner"), eq("testrepo"), eq(42L),
                 contains("I hit an internal error while processing this request: `simulated coding failure`"));
@@ -320,11 +370,11 @@ class IssueImplementationServiceTest {
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String contextResponse = """
                 ```json
@@ -351,25 +401,25 @@ class IssueImplementationServiceTest {
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenReturn(contextResponse, implResponse);
 
-        when(toolExecutionService.executeContextTool(eq(FAKE_WORKSPACE), eq("branch-switcher"), eq(List.of("develop"))))
+        when(toolExecutionService.executeContextTool(eq(workspace), eq("branch-switcher"), eq(List.of("develop"))))
                 .thenReturn(new ToolResult(true, 0, "Switched workspace branch to: develop", ""));
-        when(toolExecutionService.executeContextTool(eq(FAKE_WORKSPACE), eq("rg"), eq(List.of("Feature", "src"))))
+        when(toolExecutionService.executeContextTool(eq(workspace), eq("rg"), eq(List.of("Feature", "src"))))
                 .thenReturn(new ToolResult(true, 0, "No matches found for pattern: Feature", ""));
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written: src/Feature.java", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("develop"))).thenReturn(1L);
 
         service.handleIssueAssigned(payload);
 
-        verify(toolExecutionService).executeContextTool(eq(FAKE_WORKSPACE), eq("branch-switcher"), eq(List.of("develop")));
+        verify(toolExecutionService).executeContextTool(eq(workspace), eq("branch-switcher"), eq(List.of("develop")));
         verify(repositoryClient).createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("develop"));
     }
@@ -380,11 +430,11 @@ class IssueImplementationServiceTest {
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String contextResponse = """
                 ```json
@@ -410,16 +460,16 @@ class IssueImplementationServiceTest {
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenReturn(contextResponse, implResponse);
 
-        when(toolExecutionService.executeContextTool(eq(FAKE_WORKSPACE), eq("branch-switcher"), eq(List.of("develop"))))
+        when(toolExecutionService.executeContextTool(eq(workspace), eq("branch-switcher"), eq(List.of("develop"))))
                 .thenReturn(new ToolResult(false, 1, null, null));
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written: src/Feature.java", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"))).thenReturn(1L);
@@ -437,11 +487,11 @@ class IssueImplementationServiceTest {
         payload.getIssue().setRef("refs/heads/release/1.x");
 
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "release/1.x"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "pom.xml")));
+                .thenReturn(List.of(new RepositoryTreeEntry("pom.xml", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("release/1.x"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String followUpContextResponse = """
                 ```json
@@ -465,13 +515,13 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getFileContent("testowner", "testrepo", "pom.xml", "release/1.x"))
                 .thenReturn("<project />");
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written: src/Feature.java", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("release/1.x"))).thenReturn(1L);
@@ -491,8 +541,8 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main")).thenReturn(List.of());
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), any(), any(), any(), any()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), any(), any(), any(), any()))
+                .thenReturn(WorkspaceResult.success(workspace));
         // AI never provides runTools
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenReturn("I don't know how to do this");
@@ -500,7 +550,7 @@ class IssueImplementationServiceTest {
         service.handleIssueAssigned(payload);
 
         verify(repositoryClient, never()).createPullRequest(any(), any(), any(), any(), any(), any());
-        verify(workspaceService, never()).commitAndPush(any(), any(), any(), any(), any(), anyBoolean());
+        verify(workspace, never()).commitAndPush(any(), any(), anyBoolean());
     }
 
     @Test
@@ -510,8 +560,8 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main")).thenReturn(List.of());
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), any(), any(), any(), any()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), any(), any(), any(), any()))
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String implResponse = """
                 ```json
@@ -532,7 +582,7 @@ class IssueImplementationServiceTest {
         when(toolExecutionService.executeTool(any(), any(), any()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
         // Commit fails
-        when(workspaceService.commitAndPush(any(), any(), any(), any(), any(), anyBoolean()))
+        when(workspace.commitAndPush(any(), any(), anyBoolean()))
                 .thenReturn(false);
 
         service.handleIssueAssigned(payload);
@@ -551,11 +601,11 @@ class IssueImplementationServiceTest {
 
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main"))
-                .thenReturn(List.of(Map.of("type", "blob", "path", "README.md")));
+                .thenReturn(List.of(new RepositoryTreeEntry("README.md", RepositoryTreeEntry.Type.FILE)));
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("main"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String implResponse = """
                 ```json
@@ -576,21 +626,21 @@ class IssueImplementationServiceTest {
         when(mcpOrchestrationService.executeTool(any(), any(), eq("mcp:github:list_issues"), anyList()))
                 .thenReturn(new ToolResult(false, 1, "", "cursor pagination required"));
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("write-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("write-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File written", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
 
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true)))
                 .thenReturn(true);
         when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"))).thenReturn(1L);
 
         serviceWithMcp.handleIssueAssigned(payload);
 
-        verify(workspaceService).commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(true));
+        verify(workspace).commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(true));
         verify(repositoryClient).createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
                 eq("ai-agent/issue-42"), eq("main"));
     }
@@ -617,9 +667,9 @@ class IssueImplementationServiceTest {
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
         when(sessionService.toAiMessages(any())).thenReturn(
                 new ArrayList<>(List.of(AiMessage.builder().role("user").content("Please trace where Config is used").build())));
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("ai-agent/issue-42"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         // First: request context tools
         String firstResponse = """
@@ -648,27 +698,27 @@ class IssueImplementationServiceTest {
                 .thenReturn(firstResponse, secondResponse);
 
         // Context tool stub (executeContextTool is called directly, no isContextTool check needed)
-        when(toolExecutionService.executeContextTool(eq(FAKE_WORKSPACE), eq("rg"), anyList()))
+        when(toolExecutionService.executeContextTool(eq(workspace), eq("rg"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "src/Config.java:12: ConfigService configService", ""));
 
         // File tool stubs for second round
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("patch-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File patched", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(false)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(false)))
                 .thenReturn(true);
 
         service.handleIssueComment(payload);
 
-        verify(toolExecutionService).executeContextTool(eq(FAKE_WORKSPACE), eq("rg"),
+        verify(toolExecutionService).executeContextTool(eq(workspace), eq("rg"),
                 eq(List.of("ConfigService", "src")));
-        verify(toolExecutionService).executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"),
+        verify(toolExecutionService).executeFileTool(eq(workspace), eq("patch-file"),
                 eq(List.of("src/Config.java", "old", "new")));
-        verify(workspaceService).commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(false));
-        verify(workspaceService).cleanupWorkspace(FAKE_WORKSPACE);
+        verify(workspace).commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(false));
+        verify(workspace).close();
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
         verify(aiClient, times(2)).chat(anyList(), promptCaptor.capture(), anyString(), isNull(), anyInt());
         assertThat(promptCaptor.getAllValues().getFirst()).contains("Existing clarification from issue author");
@@ -693,9 +743,9 @@ class IssueImplementationServiceTest {
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
         when(sessionService.toAiMessages(any())).thenReturn(
                 new ArrayList<>(List.of(AiMessage.builder().role("user").content("Please inspect the current branch state").build())));
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("ai-agent/issue-42"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String firstResponse = """
                 ```json
@@ -722,12 +772,12 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getFileContent("testowner", "testrepo", "README.md", "ai-agent/issue-42"))
                 .thenReturn("branch-specific readme");
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("patch-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File patched", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(false)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(false)))
                 .thenReturn(true);
 
         service.handleIssueComment(payload);
@@ -737,7 +787,7 @@ class IssueImplementationServiceTest {
     }
 
     @Test
-    void handleIssueComment_unhandledFailure_postsUnifiedInternalErrorComment() {
+    void handleIssueComment_unhandledFailure_postsUnifiedInternalErrorCommentAndFails() {
         WebhookPayload payload = createCommentPayload("Please continue");
 
         AgentSession session = new AgentSession("testowner", "testrepo", 42L, "Add new feature X");
@@ -752,13 +802,15 @@ class IssueImplementationServiceTest {
         when(sessionService.compactContextWindow(any())).thenReturn(session);
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("ai-agent/issue-42"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
         when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt()))
                 .thenThrow(new RuntimeException("follow-up coding failure"));
 
-        service.handleIssueComment(payload);
+        // The failure is passed on, so the workflow run is recorded as failed.
+        assertThatThrownBy(() -> service.handleIssueComment(payload))
+                .hasMessage("follow-up coding failure");
 
         verify(repositoryClient).postIssueComment(eq("testowner"), eq("testrepo"), eq(42L),
                 contains("I hit an internal error while processing this request: `follow-up coding failure`"));
@@ -783,9 +835,9 @@ class IssueImplementationServiceTest {
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
         when(sessionService.toAiMessages(any())).thenReturn(
                 new ArrayList<>(List.of(AiMessage.builder().role("user").content("Please continue").build())));
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
                 eq("ai-agent/issue-42"), isNull()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
+                .thenReturn(WorkspaceResult.success(workspace));
 
         String response = """
                 ```json
@@ -805,18 +857,18 @@ class IssueImplementationServiceTest {
         when(mcpOrchestrationService.executeTool(any(), any(), eq("mcp:github:list_issues"), anyList()))
                 .thenReturn(new ToolResult(false, 1, "", "cursor pagination required"));
 
-        when(toolExecutionService.executeFileTool(eq(FAKE_WORKSPACE), eq("patch-file"), anyList()))
+        when(toolExecutionService.executeFileTool(eq(workspace), eq("patch-file"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "File patched", ""));
-        when(toolExecutionService.executeTool(eq(FAKE_WORKSPACE), eq("mvn"), anyList()))
+        when(toolExecutionService.executeTool(eq(workspace), eq("mvn"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
-        when(workspaceService.commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(false)))
+        when(workspace.commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(false)))
                 .thenReturn(true);
 
         serviceWithMcp.handleIssueComment(payload);
 
-        verify(workspaceService).commitAndPush(eq(FAKE_WORKSPACE), eq("ai-agent/issue-42"),
-                anyString(), anyString(), anyString(), eq(false));
+        verify(workspace).commitAndPush(eq("ai-agent/issue-42"),
+                anyString(), eq(false));
     }
 
     // ---- answer-only completion (issue #418) ----
@@ -828,9 +880,9 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main")).thenReturn(List.of());
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), any(), any(), any(), any()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), any(), any(), any(), any()))
+                .thenReturn(WorkspaceResult.success(workspace));
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         // NATIVE mode: the model never calls a tool and answers in prose.
         when(aiClient.supportsNativeTools()).thenReturn(true);
         String answer = "docker-compose.yaml starts with version, services, then the ollama service.";
@@ -854,7 +906,7 @@ class IssueImplementationServiceTest {
             assertThat(comment.toLowerCase()).doesNotContain("no code changes are needed");
         });
         verify(sessionService).setStatus(any(), eq(AgentSession.AgentSessionStatus.ANSWERED));
-        verify(workspaceService, never()).commitAndPush(any(), any(), any(), any(), any(), anyBoolean());
+        verify(workspace, never()).commitAndPush(any(), any(), anyBoolean());
         verify(repositoryClient, never()).createPullRequest(any(), any(), any(), any(), any(), any());
     }
 
@@ -873,9 +925,9 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
         when(sessionService.toAiMessages(any())).thenReturn(new ArrayList<>());
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), eq("testowner"), eq("testrepo"),
-                eq("ai-agent/issue-42"), isNull())).thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
+                eq("ai-agent/issue-42"), isNull())).thenReturn(WorkspaceResult.success(workspace));
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         when(aiClient.supportsNativeTools()).thenReturn(true);
         String answer = "The compose file declares ollama, gitea and postgres.";
         // doReturn/when (not when/…/thenReturn): chatWithTools is a *default* method,
@@ -896,7 +948,183 @@ class IssueImplementationServiceTest {
         });
         // An answer to a follow-up question must not erase the open-PR state.
         verify(sessionService).setStatus(eq(session), eq(AgentSession.AgentSessionStatus.PR_CREATED));
-        verify(workspaceService, never()).commitAndPush(any(), any(), any(), any(), any(), anyBoolean());
+        verify(workspace, never()).commitAndPush(any(), any(), anyBoolean());
+    }
+
+    /**
+     * A comment on a pull request carries the PR number, while the session that answers it belongs
+     * to the issue the PR implements — two different numbers. The branch name, the commit message
+     * and the PR body must name the issue; only the replies belong to the thread the user wrote in.
+     */
+    @Test
+    void handleIssueComment_onPullRequest_namesTheSessionIssueButRepliesOnTheThread() {
+        WebhookPayload payload = createCommentPayload("Please finish the implementation", 261L);
+
+        AgentSession session = new AgentSession("testowner", "testrepo", 260L, "Add new feature X");
+        // No branch yet, so this run has to create one; the pull request already exists, so it
+        // must not open a second one.
+        session.setPrNumber(261L);
+        session.setStatus(AgentSession.AgentSessionStatus.PR_CREATED);
+
+        // The comment sits on the PR, so the issue lookup misses and the PR fallback finds it.
+        when(sessionService.getSessionByIssue("testowner", "testrepo", 261L)).thenReturn(Optional.empty());
+        when(sessionService.getSessionByPr("testowner", "testrepo", 261L)).thenReturn(Optional.of(session));
+        when(sessionService.compactContextWindow(any())).thenReturn(session);
+        when(repositoryClient.getIssueComments("testowner", "testrepo", 261L)).thenReturn(List.of());
+        when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
+        when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
+        when(sessionService.toAiMessages(any())).thenReturn(new ArrayList<>(List.of(
+                AiMessage.builder().role("user").content("Please finish the implementation").build())));
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
+                eq("main"), isNull())).thenReturn(WorkspaceResult.success(workspace));
+
+        String implResponse = """
+                ```json
+                {
+                  "summary": "Implemented",
+                  "runTools": [
+                    {"id": "pr-001", "tool": "patch-file", "args": ["src/F.java", "old", "new"]},
+                    {"id": "pr-002", "tool": "mvn", "args": ["compile"]}
+                  ]
+                }
+                ```
+                """;
+        when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt())).thenReturn(implResponse);
+        when(toolExecutionService.executeFileTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "ok", ""));
+        when(toolExecutionService.executeTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
+        when(workspace.commitAndPush(eq("ai-agent/issue-260"), anyString(), eq(true))).thenReturn(true);
+
+        service.handleIssueComment(payload);
+
+        // Branch and commit message name the issue the session implements, not the PR.
+        ArgumentCaptor<String> commitMessage = ArgumentCaptor.forClass(String.class);
+        verify(workspace).commitAndPush(eq("ai-agent/issue-260"), commitMessage.capture(), eq(true));
+        assertThat(commitMessage.getValue()).contains("#260").doesNotContain("#261");
+        verify(sessionService).setBranchName(session, "ai-agent/issue-260");
+        // The reply stays on the thread the user commented in — including the progress
+        // comments the strategy posts while the tools run.
+        verify(repositoryClient).postIssueComment(eq("testowner"), eq("testrepo"), eq(261L),
+                contains("additional changes"));
+        verify(repositoryClient).postIssueComment(eq("testowner"), eq("testrepo"), eq(261L),
+                contains("🔧 **Tool Execution**"));
+        verify(repositoryClient, never()).postIssueComment(eq("testowner"), eq("testrepo"),
+                eq(260L), anyString());
+    }
+
+    /**
+     * A follow-up that runs before the pull request exists. The branch, the commit and the pull
+     * request this run opens all name the issue, while the replies stay on the thread the comment
+     * arrived on.
+     */
+    @Test
+    void handleIssueComment_beforeThePullRequestExists_opensItForTheIssue() {
+        WebhookPayload payload = createCommentPayload("Please finish the implementation", 260L);
+
+        AgentSession session = new AgentSession("testowner", "testrepo", 260L, "Add new feature X");
+        session.setStatus(AgentSession.AgentSessionStatus.IN_PROGRESS);
+
+        when(sessionService.getSessionByIssue("testowner", "testrepo", 260L)).thenReturn(Optional.of(session));
+        when(sessionService.compactContextWindow(any())).thenReturn(session);
+        when(repositoryClient.getIssueComments("testowner", "testrepo", 260L)).thenReturn(List.of());
+        when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
+        when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
+        when(sessionService.toAiMessages(any())).thenReturn(new ArrayList<>(List.of(
+                AiMessage.builder().role("user").content("Please finish the implementation").build())));
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
+                eq("main"), isNull())).thenReturn(WorkspaceResult.success(workspace));
+
+        String implResponse = """
+                ```json
+                {
+                  "summary": "Implemented",
+                  "runTools": [
+                    {"id": "pr-001", "tool": "patch-file", "args": ["src/F.java", "old", "new"]},
+                    {"id": "pr-002", "tool": "mvn", "args": ["compile"]}
+                  ]
+                }
+                ```
+                """;
+        when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt())).thenReturn(implResponse);
+        when(toolExecutionService.executeFileTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "ok", ""));
+        when(toolExecutionService.executeTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
+        when(workspace.commitAndPush(eq("ai-agent/issue-260"), anyString(), eq(true))).thenReturn(true);
+        when(repositoryClient.createPullRequest(eq("testowner"), eq("testrepo"), anyString(), anyString(),
+                anyString(), anyString())).thenReturn(261L);
+
+        service.handleIssueComment(payload);
+
+        verify(sessionService).setBranchName(session, "ai-agent/issue-260");
+        verify(workspace).commitAndPush(eq("ai-agent/issue-260"),
+                contains("follow-up for #260"), eq(true));
+        // The pull request this run opens is the issue's, not the number the comment came from.
+        ArgumentCaptor<String> prTitle = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> prBody = ArgumentCaptor.forClass(String.class);
+        verify(repositoryClient).createPullRequest(eq("testowner"), eq("testrepo"),
+                prTitle.capture(), prBody.capture(), eq("ai-agent/issue-260"), eq("main"));
+        assertThat(prTitle.getValue()).contains("fixes #260").doesNotContain("#261");
+        assertThat(prBody.getValue()).contains("#260");
+        verify(sessionService).setPrNumber(session, 261L);
+        // Everything the run says lands on the thread the comment came from.
+        verify(repositoryClient, never()).postIssueComment(anyString(), anyString(),
+                eq(261L), anyString());
+    }
+
+    /**
+     * A follow-up may arrive after compaction, when the persisted history no longer holds the
+     * specification. The prompt must still state the task, so the issue is re-read and put in
+     * front of the comment thread.
+     */
+    @Test
+    void handleIssueComment_promptCarriesTheIssueSpecification() {
+        WebhookPayload payload = createCommentPayload("Please adjust the page size");
+
+        AgentSession session = new AgentSession("testowner", "testrepo", 42L, "Add new feature X");
+        session.setBranchName("ai-agent/issue-42");
+        session.setPrNumber(1L);
+        session.setStatus(AgentSession.AgentSessionStatus.PR_CREATED);
+
+        when(sessionService.getSessionByIssue("testowner", "testrepo", 42L)).thenReturn(Optional.of(session));
+        when(sessionService.compactContextWindow(any())).thenReturn(session);
+        when(repositoryClient.getIssueComments("testowner", "testrepo", 42L)).thenReturn(List.of());
+        when(repositoryClient.getIssueDetails("testowner", "testrepo", 42L))
+                .thenReturn(Map.of("title", "Add new feature X", "body", "Acceptance: page size 20"));
+        when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
+        when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
+        when(sessionService.toAiMessages(any())).thenReturn(new ArrayList<>());
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), eq("testowner"), eq("testrepo"),
+                eq("ai-agent/issue-42"), isNull())).thenReturn(WorkspaceResult.success(workspace));
+
+        String implResponse = """
+                ```json
+                {
+                  "summary": "Adjusted the page size",
+                  "runTools": [
+                    {"id": "s-001", "tool": "patch-file", "args": ["src/Page.java", "10", "20"]},
+                    {"id": "s-002", "tool": "mvn", "args": ["compile"]}
+                  ]
+                }
+                ```
+                """;
+        when(aiClient.chat(anyList(), anyString(), anyString(), isNull(), anyInt())).thenReturn(implResponse);
+        when(toolExecutionService.executeFileTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "ok", ""));
+        when(toolExecutionService.executeTool(any(), any(), any()))
+                .thenReturn(new ToolResult(true, 0, "BUILD SUCCESS", ""));
+        when(workspace.commitAndPush(any(), any(), anyBoolean())).thenReturn(true);
+
+        service.handleIssueComment(payload);
+
+        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
+        verify(aiClient, atLeastOnce()).chat(anyList(), prompt.capture(), anyString(), isNull(), anyInt());
+        assertThat(prompt.getValue()).contains("**Title**: Add new feature X");
+        assertThat(prompt.getValue()).contains("Acceptance: page size 20");
+        assertThat(prompt.getValue()).contains("Please adjust the page size");
+        assertThat(prompt.getValue().indexOf("## Issue"))
+                .isLessThan(prompt.getValue().indexOf("## New User Comment"));
     }
 
     /**
@@ -923,10 +1151,10 @@ class IssueImplementationServiceTest {
         });
         assertThat(postedComments()).noneSatisfy(comment -> assertThat(comment).contains(answer));
         verify(sessionService).setStatus(any(), eq(AgentSession.AgentSessionStatus.ANSWERED));
-        verify(workspaceService, never()).commitAndPush(any(), any(), any(), any(), any(), anyBoolean());
+        verify(workspace, never()).commitAndPush(any(), any(), anyBoolean());
         verify(repositoryClient, never()).createPullRequest(any(), any(), any(), any(), any(), any());
         // The cat round really ran against the workspace.
-        verify(toolExecutionService).executeContextTool(eq(FAKE_WORKSPACE), eq("cat"),
+        verify(toolExecutionService).executeContextTool(eq(workspace), eq("cat"),
                 eq(List.of("docker-compose.yaml")));
     }
 
@@ -951,7 +1179,7 @@ class IssueImplementationServiceTest {
             assertThat(comment).contains(answer);
         });
         verify(sessionService).setStatus(any(), eq(AgentSession.AgentSessionStatus.ANSWERED));
-        verify(workspaceService, never()).commitAndPush(any(), any(), any(), any(), any(), anyBoolean());
+        verify(workspace, never()).commitAndPush(any(), any(), anyBoolean());
         verify(repositoryClient, never()).createPullRequest(any(), any(), any(), any(), any(), any());
     }
 
@@ -960,11 +1188,11 @@ class IssueImplementationServiceTest {
         when(repositoryClient.getDefaultBranch("testowner", "testrepo")).thenReturn("main");
         when(repositoryClient.getRepositoryTree("testowner", "testrepo", "main")).thenReturn(List.of());
         when(promptService.getSystemPrompt("agent")).thenReturn("You are an agent");
-        when(workspaceService.prepareWorkspace(eq(repositoryClient), any(), any(), any(), any()))
-                .thenReturn(WorkspaceResult.success(FAKE_WORKSPACE));
-        when(workspaceService.hasUncommittedChanges(any())).thenReturn(false);
+        when(workspaceService.prepareWorkspace(eq(repositoryPlatform), any(), any(), any(), any()))
+                .thenReturn(WorkspaceResult.success(workspace));
+        when(workspace.hasUncommittedChanges()).thenReturn(false);
         when(aiClient.supportsNativeTools()).thenReturn(true);
-        lenient().when(toolExecutionService.executeContextTool(eq(FAKE_WORKSPACE), eq("cat"), anyList()))
+        lenient().when(toolExecutionService.executeContextTool(eq(workspace), eq("cat"), anyList()))
                 .thenReturn(new ToolResult(true, 0, "version: '3'\nservices:\n  ollama:\n", ""));
     }
 
@@ -985,21 +1213,28 @@ class IssueImplementationServiceTest {
     private static ChatTurn catTurn(String path) {
         var args = tools.jackson.databind.node.JsonNodeFactory.instance.objectNode();
         args.put("path", path);
-        return new ChatTurn("", List.of(new org.remus.giteabot.ai.ToolCall("call-cat", "cat", args)),
+        return new ChatTurn("", List.of(new org.remus.giteabot.ai.model.ToolCall("call-cat", "cat", args)),
                 StopReason.TOOL_USE, 100L, 10L);
     }
 
     private WebhookPayload createCommentPayload(String commentBody) {
+        return createCommentPayload(commentBody, 42L);
+    }
+
+    /**
+     * @param number the number the comment is attached to: the issue number on an issue, but the
+     *               pull-request number on a PR — both share one number line.
+     */
+    private WebhookPayload createCommentPayload(String commentBody, long number) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("created");
 
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(100L);
+        comment.setId(CommentId.NumericCommentId.of(100L));
         comment.setBody(commentBody);
         payload.setComment(comment);
 
         WebhookPayload.Issue issue = new WebhookPayload.Issue();
-        issue.setNumber(42L);
+        issue.setNumber(number);
         issue.setTitle("Add new feature X");
         issue.setBody("Please implement feature X");
         payload.setIssue(issue);
@@ -1018,7 +1253,6 @@ class IssueImplementationServiceTest {
 
     private WebhookPayload createIssuePayload() {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("assigned");
 
         WebhookPayload.Owner assignee = new WebhookPayload.Owner();
         assignee.setLogin("ai_bot");
@@ -1056,22 +1290,12 @@ class IssueImplementationServiceTest {
                 "mcp:github:list_issues"
         )));
         IssueImplementationContext context = new IssueImplementationContext(
-                repositoryClient, aiClient, null, null, mcpOrchestrationService, null, catalog, null, 200_000);
-        return new IssueImplementationService(context, collaborators(agentConfig));
-    }
-
-    private IssueImplementationService createServiceWithBotUsername(String botUsername) {
-        AgentConfigProperties agentConfig = new AgentConfigProperties();
-        agentConfig.setEnabled(true);
-        agentConfig.setMaxFiles(10);
-        agentConfig.setBranchPrefix("ai-agent/");
-        IssueImplementationContext context = new IssueImplementationContext(
-                repositoryClient, aiClient, null, botUsername, null, null, McpToolCatalog.empty(), null, 200_000);
+                repositoryPlatform, aiClient, null, mcpOrchestrationService, null, catalog, null, 200_000);
         return new IssueImplementationService(context, collaborators(agentConfig));
     }
 
     private AgentCollaborators collaborators(AgentConfigProperties agentConfig) {
         return new AgentCollaborators(promptService, agentConfig, sessionService,
-                toolExecutionService, toolCatalog, workspaceService);
+                toolExecutionService, toolCatalog, workspaceService, null);
     }
 }

@@ -13,8 +13,8 @@ import org.remus.giteabot.agent.loop.AgentRunContext;
 import org.remus.giteabot.agent.loop.LoopOutcome;
 import org.remus.giteabot.agent.loop.ToolingMode;
 import org.remus.giteabot.agent.model.ImplementationPlan;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
+import org.remus.giteabot.agent.session.entity.AgentSession;
 import org.remus.giteabot.agent.shared.BranchRefs;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.shared.McpTools;
@@ -22,20 +22,23 @@ import org.remus.giteabot.agent.shared.SystemPromptAssembler;
 import org.remus.giteabot.agent.shared.ToolFailures;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.config.PromptService;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.McpConfiguration;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.RepositoryTreeEntry;
+import org.remus.giteabot.systemsettings.entity.McpConfiguration;
 
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -54,10 +57,8 @@ import java.util.Optional;
 public class IssueImplementationService {
 
     private static final String AGENT_PROMPT_NAME = "agent";
-    /** Git author identity used for automated commits. */
-    private static final String GIT_AUTHOR_NAME  = "AI Agent";
-    private static final String GIT_AUTHOR_EMAIL = "ai-agent@bot.local";
 
+    private final RepositoryPlatform repositoryPlatform;
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final PromptService promptService;
@@ -67,7 +68,6 @@ public class IssueImplementationService {
     private final ToolCatalog toolCatalog;
     private final WorkspaceService workspaceService;
     private final String issueAgentSystemPrompt;
-    private final String botUsername;
     private final McpOrchestrationService mcpOrchestrationService;
     private final McpConfiguration mcpConfiguration;
     private final McpToolCatalog mcpToolCatalog;
@@ -89,7 +89,8 @@ public class IssueImplementationService {
         AgentConfigProperties agentConfig = collaborators.agentConfig();
         ToolExecutionService toolExecutionService = collaborators.toolExecutionService();
         ToolCatalog toolCatalog = collaborators.toolCatalog();
-        this.repositoryClient = context.repositoryClient();
+        this.repositoryPlatform = context.repositoryPlatform();
+        this.repositoryClient = repositoryPlatform.getClient();
         this.aiClient = context.aiClient();
         this.promptService = collaborators.promptService();
         this.agentConfig = agentConfig;
@@ -98,7 +99,6 @@ public class IssueImplementationService {
         this.toolCatalog = toolCatalog;
         this.workspaceService = collaborators.workspaceService();
         this.issueAgentSystemPrompt = context.issueAgentSystemPrompt();
-        this.botUsername = context.botUsername();
         this.mcpOrchestrationService = context.mcpOrchestrationService();
         this.mcpConfiguration = context.mcpConfiguration();
         this.mcpToolCatalog = context.mcpToolCatalog();
@@ -108,11 +108,12 @@ public class IssueImplementationService {
 
         this.responseParser = new AiResponseParser();
         this.promptBuilder = new AgentPromptBuilder(agentConfig != null ? agentConfig.getContext() : null);
-        this.notificationService = new IssueNotificationService(this.repositoryClient, responseParser, toolCatalog);
+        this.notificationService = new IssueNotificationService(this.repositoryPlatform, responseParser, toolCatalog);
         this.errorNotificationService = new AgentErrorNotificationService(this.repositoryClient);
         this.branchSwitcher = new BranchSwitcher(toolExecutionService);
         this.toolRouter = new AgentToolRouter(toolExecutionService, toolCatalog, this.mcpOrchestrationService,
-                this.mcpConfiguration, this.mcpToolCatalog, this.repositoryClient, this.allowedBuiltinTools);
+                this.mcpConfiguration, this.mcpToolCatalog, this.repositoryClient,
+                this.allowedBuiltinTools, collaborators.pythonExecution());
         this.criticAgent = new CriticAgent(
                 agentConfig != null ? agentConfig.getCritic() : null,
                 agentConfig != null ? agentConfig.getBudget() : null,
@@ -125,15 +126,14 @@ public class IssueImplementationService {
         String repoFullName = payload.getRepository().getFullName();
         Long   issueNumber  = payload.getIssue().getNumber();
         String issueTitle   = payload.getIssue().getTitle();
-        String issueBody    = payload.getIssue().getBody();
         String issueRef     = normalizeBranchRef(payload.getIssue().getRef());
 
         log.info("Starting implementation for issue #{} '{}' in {}", issueNumber, issueTitle, repoFullName);
 
         // Check if there's already a session for this issue
-        Optional<AgentSession> existingSession = sessionService.getSessionByIssue(owner, repo, issueNumber);
-        if (existingSession.isPresent()) {
-            if (existingSession.get().getSessionType() != AgentSession.AgentSessionType.CODING) {
+        AgentSession existingSession = sessionService.getSessionByIssue(owner, repo, issueNumber).orElse(null);
+        if (existingSession != null) {
+            if (existingSession.getSessionType() != AgentSession.AgentSessionType.CODING) {
                 repositoryClient.postIssueComment(owner, repo, issueNumber,
                         "🤖 **AI Agent**: A technical-writer session already exists for this issue. "
                                 + "Please clone the issue if you want the coding agent to implement it separately.");
@@ -143,7 +143,6 @@ public class IssueImplementationService {
         }
 
         AgentSession session = sessionService.createSession(owner, repo, issueNumber, issueTitle);
-        Path workspaceDir = null;
 
         try {
             String issueCommentsContext = fetchIssueCommentsContext(owner, repo, issueNumber);
@@ -163,127 +162,136 @@ public class IssueImplementationService {
 
             // Clone repository once — all operations happen in this workspace
             WorkspaceResult wsResult = workspaceService.prepareWorkspace(
-                    repositoryClient, owner, repo, baseBranch, null);
+                    repositoryPlatform, owner, repo, baseBranch, null);
             if (!wsResult.success()) {
                 sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
                 repositoryClient.postIssueComment(owner, repo, issueNumber,
                         "⚠️ **AI Agent**: Failed to prepare workspace: " + wsResult.error());
                 return;
             }
-            workspaceDir = wsResult.workspacePath();
-
-            // Fetch repository tree for context
-            List<Map<String, Object>> tree = repositoryClient.getRepositoryTree(owner, repo, baseBranch);
-            String treeContext  = promptBuilder.buildTreeContext(tree);
-            String systemPrompt = resolveAgentSystemPrompt();
-
-            // Single implementation loop — symmetric to WriterAgentService#handleIssueAssigned.
-            // The previous "Step 1" (separate one-shot AI call to ask which files were needed)
-            // has been folded into the AgentLoop: the CodingAgentStrategy already supports
-            // context-only rounds (`requestFiles`/`requestTools` in legacy mode, or `cat`/`rg`
-            // tool calls in native mode), so a dedicated pre-loop turn was redundant and
-            // diverged from the writer flow.
-            String implementationPrompt = promptBuilder.buildImplementationPromptWithContext(
-                    issueTitle, issueBody, issueCommentsContext, treeContext,
-                    "(no files preloaded — request more via `requestFiles`/`requestTools` or "
-                            + "use context tools like `cat`, `rg`, `find`, `tree` if you need to inspect specific files)");
-
-            // Tool listings are now part of the system prompt (rendered dynamically
-            // by SystemPromptAssembler in LEGACY mode / advertised via the function-calling
-            // API in NATIVE mode), so the implementation prompt no longer duplicates them.
-            log.info("Starting implementation loop for issue #{}", issueNumber);
-            ToolImplementationLoopResult implementationResult = runToolImplementationLoop(
-                    session, implementationPrompt, systemPrompt, workspaceDir, owner, repo, issueNumber, baseBranch);
-            boolean implementationSucceeded = implementationResult.success();
-            baseBranch = implementationResult.selectedBranch();
-
-            // Answer-only run: the issue needed no repository change. Publish the
-            // model's answer and stop — no commit, no push, no PR, and no critic
-            // (there is no diff to reflect on).
-            if (implementationResult.answer() != null) {
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.ANSWERED);
-                notificationService.postAnswerComment(owner, repo, issueNumber,
-                        implementationResult.answer().text());
-                log.info("Issue #{} answered without repository changes; no PR opened", issueNumber);
-                return;
+            try (Workspace workspace = wsResult.workspace()) {
+                implementIssue(workspace, session, payload, issueCommentsContext, baseBranch);
             }
-
-            if (!implementationSucceeded) {
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        """
-                        🤖 **AI Agent**: I was unable to produce a valid implementation for this issue. \
-                        The issue may be too complex or ambiguous for automated implementation.
-
-                        You can mention me in a comment to provide more details or clarification.""");
-                return;
-            }
-
-            // Commit and push to new feature branch
-            String branchName = agentConfig.getBranchPrefix() + "issue-" + issueNumber;
-            sessionService.setBranchName(session, branchName);
-
-            // Step 7.3 — optional Critic / Reflection step. With critic.enabled=false
-            // (default) this short-circuits without an LLM call.
-            ImplementationPlan plannedPlan = implementationResult.plan();
-            ReflectionResult reflection = criticAgent.review(
-                    issueTitle, issueBody,
-                    plannedPlan != null ? plannedPlan.getSummary() : null,
-                    workspaceService.diffStat(workspaceDir),
-                    aiClient);
-            if (reflection.outcome() == ReflectionResult.Outcome.ABORT) {
-                log.warn("Critic aborted implementation for issue #{}: {}",
-                        issueNumber, reflection.feedback());
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        "🤖 **AI Agent (Critic)**: I reviewed my own implementation and decided not to "
-                                + "open a PR. Reason: " + reflection.feedback());
-                return;
-            }
-            if (reflection.outcome() == ReflectionResult.Outcome.ITERATE) {
-                log.info("Critic requested another iteration for issue #{}: {}",
-                        issueNumber, reflection.feedback());
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        "🤖 **AI Agent (Critic)**: My implementation needs another iteration. "
-                                + "Mention me to retry. Feedback: " + reflection.feedback());
-                return;
-            }
-
-            String commitMessage = String.format("agent: implement #%d - %s", issueNumber, issueTitle);
-            boolean pushed = workspaceService.commitAndPush(workspaceDir, branchName, commitMessage,
-                    GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, true);
-
-            if (!pushed) {
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        "🤖 **AI Agent**: Implementation succeeded but pushing the branch failed. Please check the logs.");
-                return;
-            }
-
-            // Create pull request
-            ImplementationPlan lastPlan = implementationResult.plan();
-            String prTitle = String.format("AI Agent: %s (fixes #%d)", issueTitle, issueNumber);
-            String prBody  = promptBuilder.buildPrBody(issueNumber, lastPlan != null ? lastPlan
-                    : ImplementationPlan.builder().summary("Automated implementation").build());
-            Long prNumber = repositoryClient.createPullRequest(owner, repo, prTitle, prBody,
-                    branchName, baseBranch);
-
-            sessionService.setPrNumber(session, prNumber);
-            notificationService.postSuccessComment(owner, repo, issueNumber, lastPlan, prNumber);
-            log.info("Successfully created PR #{} for issue #{} in {}", prNumber, issueNumber, repoFullName);
-
         } catch (Exception e) {
-            log.error("Failed to implement issue #{} in {}: {}", issueNumber, repoFullName, e.getMessage(), e);
+            log.error("Failed to implement issue #{} in {}: {}", issueNumber, repoFullName, e.getMessage());
             sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
             errorNotificationService.postInternalErrorComment(owner, repo, issueNumber,
                     "AI Agent",
                     "Please try again or mention me again with more details.", e);
-        } finally {
-            if (workspaceDir != null) {
-                workspaceService.cleanupWorkspace(workspaceDir);
-            }
+            throw e;
         }
+    }
+
+    /** Runs the implementation in the prepared workspace, then pushes it and opens the PR. */
+    private void implementIssue(Workspace workspace, AgentSession session, WebhookPayload payload,
+                                String issueCommentsContext, String baseBranch) {
+        String owner = payload.getRepository().getOwner().getLogin();
+        String repo = payload.getRepository().getName();
+        String repoFullName = payload.getRepository().getFullName();
+        Long issueNumber = payload.getIssue().getNumber();
+        String issueTitle = payload.getIssue().getTitle();
+        String issueBody = payload.getIssue().getBody();
+
+        // Fetch repository tree for context
+        List<RepositoryTreeEntry> tree = repositoryClient.getRepositoryTree(owner, repo, baseBranch);
+        String treeContext  = promptBuilder.buildTreeContext(tree);
+        String systemPrompt = resolveAgentSystemPrompt();
+
+        // Single implementation loop — symmetric to WriterAgentService#handleIssueAssigned.
+        // The previous "Step 1" (separate one-shot AI call to ask which files were needed)
+        // has been folded into the AgentLoop: the CodingAgentStrategy already supports
+        // context-only rounds (`requestFiles`/`requestTools` in legacy mode, or `cat`/`rg`
+        // tool calls in native mode), so a dedicated pre-loop turn was redundant and
+        // diverged from the writer flow.
+        String implementationPrompt = promptBuilder.buildImplementationPromptWithContext(
+                issueTitle, issueBody, issueCommentsContext, treeContext,
+                "(no files preloaded — request more via `requestFiles`/`requestTools` or "
+                        + "use context tools like `cat`, `rg`, `find`, `tree` if you need to inspect specific files)");
+
+        // Tool listings are now part of the system prompt (rendered dynamically
+        // by SystemPromptAssembler in LEGACY mode / advertised via the function-calling
+        // API in NATIVE mode), so the implementation prompt no longer duplicates them.
+        log.info("Starting implementation loop for issue #{}", issueNumber);
+        AgentRunContext ctx = AgentRunContext.forIssue(
+                session, owner, repo, issueNumber, workspace, baseBranch);
+        ToolImplementationLoopResult implementationResult = runToolImplementationLoop(
+                ctx, implementationPrompt, systemPrompt);
+        boolean implementationSucceeded = implementationResult.success();
+
+        // Answer-only run: the issue needed no repository change. Publish the
+        // model's answer and stop — no commit, no push, no PR, and no critic
+        // (there is no diff to reflect on).
+        if (implementationResult.answer() != null) {
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.ANSWERED);
+            notificationService.postAnswerComment(owner, repo, issueNumber,
+                    implementationResult.answer().text());
+            log.info("Issue #{} answered without repository changes; no PR opened", issueNumber);
+            return;
+        }
+
+        if (!implementationSucceeded) {
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
+            repositoryClient.postIssueComment(owner, repo, issueNumber,
+                    """
+                    🤖 **AI Agent**: I was unable to produce a valid implementation for this issue. \
+                    The issue may be too complex or ambiguous for automated implementation.
+
+                    You can mention me in a comment to provide more details or clarification.""");
+            return;
+        }
+
+        // Commit and push to new feature branch
+        String branchName = agentConfig.getBranchPrefix() + "issue-" + issueNumber;
+        sessionService.setBranchName(session, branchName);
+
+        // Step 7.3 — optional Critic / Reflection step. With critic.enabled=false
+        // (default) this short-circuits without an LLM call.
+        ImplementationPlan plannedPlan = implementationResult.plan();
+        ReflectionResult reflection = criticAgent.review(
+                issueTitle, issueBody,
+                plannedPlan != null ? plannedPlan.getSummary() : null,
+                workspace.diffStat(),
+                aiClient);
+        if (reflection.outcome() == ReflectionResult.Outcome.ABORT) {
+            log.warn("Critic aborted implementation for issue #{}: {}",
+                    issueNumber, reflection.feedback());
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
+            repositoryClient.postIssueComment(owner, repo, issueNumber,
+                    "🤖 **AI Agent (Critic)**: I reviewed my own implementation and decided not to "
+                            + "open a PR. Reason: " + reflection.feedback());
+            return;
+        }
+        if (reflection.outcome() == ReflectionResult.Outcome.ITERATE) {
+            log.info("Critic requested another iteration for issue #{}: {}",
+                    issueNumber, reflection.feedback());
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
+            repositoryClient.postIssueComment(owner, repo, issueNumber,
+                    "🤖 **AI Agent (Critic)**: My implementation needs another iteration. "
+                            + "Mention me to retry. Feedback: " + reflection.feedback());
+            return;
+        }
+
+        String commitMessage = String.format("agent: implement #%d - %s", issueNumber, issueTitle);
+        boolean pushed = workspace.commitAndPush(branchName, commitMessage, true);
+
+        if (!pushed) {
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.FAILED);
+            repositoryClient.postIssueComment(owner, repo, issueNumber,
+                    "🤖 **AI Agent**: Implementation succeeded but pushing the branch failed. Please check the logs.");
+            return;
+        }
+
+        // Create pull request
+        ImplementationPlan lastPlan = implementationResult.plan();
+        String prTitle = String.format("AI Agent: %s (fixes #%d)", issueTitle, issueNumber);
+        String prBody  = promptBuilder.buildPrBody(issueNumber, lastPlan != null ? lastPlan
+                : ImplementationPlan.builder().summary("Automated implementation").build());
+        Long prNumber = repositoryClient.createPullRequest(owner, repo, prTitle, prBody,
+                branchName, implementationResult.selectedBranch());
+
+        sessionService.setPrNumber(session, prNumber);
+        notificationService.postSuccessComment(owner, repo, issueNumber, lastPlan, prNumber);
+        log.info("Successfully created PR #{} for issue #{} in {}", prNumber, issueNumber, repoFullName);
     }
 
     /**
@@ -292,13 +300,15 @@ public class IssueImplementationService {
      * {@link CodingAgentStrategy}; this method just wires up the {@link AgentLoop}
      * with that strategy and the per-run context.
      *
+     * @param ctx         the per-run context, built by the caller with
+     *                    {@link AgentRunContext#forIssue} or {@link AgentRunContext#forFollowUp}
+     *                    so that the run's naming and comment placement are decided where the run
+     *                    is started
      * @param userMessage the next user turn to kick off this loop (will be appended to the session)
      * @return success flag plus the branch finally selected for context lookups
      */
     private ToolImplementationLoopResult runToolImplementationLoop(
-            AgentSession session, String userMessage, String systemPrompt,
-            Path workspaceDir, String owner, String repo, Long issueNumber,
-            String initialContextBranch) {
+            AgentRunContext ctx, String userMessage, String systemPrompt) {
 
         CodingAgentStrategy strategy = new CodingAgentStrategy(
                 systemPrompt,
@@ -309,7 +319,6 @@ public class IssueImplementationService {
                 branchSwitcher,
                 toolRouter,
                 toolCatalog,
-                workspaceService,
                 agentConfig,
                 mcpOrchestrationService,
                 mcpToolCatalog,
@@ -329,8 +338,6 @@ public class IssueImplementationService {
                 budgetCfg.getMaxToolResultChars(), budgetCfg.getMaxHistoryChars(),
                 contextWindowTokens, budgetCfg.getProactiveCompactionThreshold());
         AgentLoop loop = new AgentLoop(aiClient, sessionService, budget);
-        AgentRunContext ctx = new AgentRunContext(
-                session, owner, repo, issueNumber, workspaceDir, initialContextBranch);
         LoopOutcome outcome = loop.run(ctx, userMessage, strategy);
         // The strategy returns the final ImplementationPlan as the outcome payload.
         // Read it from here rather than from the (detached) session object, whose
@@ -350,8 +357,7 @@ public class IssueImplementationService {
         String repo        = payload.getRepository().getName();
         String repoFullName = payload.getRepository().getFullName();
         Long   issueNumber  = payload.getIssue().getNumber();
-        Long   commentId    = payload.getComment().getId();
-        String commentBody  = payload.getComment().getBody();
+        CommentId commentId = payload.getComment().getId();
 
         log.info("Handling agent comment #{} on issue #{} in {}", commentId, issueNumber, repoFullName);
 
@@ -372,7 +378,6 @@ public class IssueImplementationService {
                             + "Please clone the issue if you want the coding agent to implement it separately.");
             return;
         }
-        Path workspaceDir = null;
 
         try {
             // The 👀 acknowledgment is owned by the webhook entry points
@@ -393,81 +398,17 @@ public class IssueImplementationService {
 
             // Clone working branch into fresh workspace
             WorkspaceResult wsResult = workspaceService.prepareWorkspace(
-                    repositoryClient, owner, repo, workingBranch, null);
+                    repositoryPlatform, owner, repo, workingBranch, null);
             if (!wsResult.success()) {
                 repositoryClient.postIssueComment(owner, repo, issueNumber,
                         "⚠️ **AI Agent**: Failed to prepare workspace: " + wsResult.error());
                 return;
             }
-            workspaceDir = wsResult.workspacePath();
-
-            String systemPrompt = resolveAgentSystemPrompt();
-            String issueCommentsContext = fetchIssueCommentsContext(owner, repo, issueNumber);
-            String userMessage  = promptBuilder.buildContinuationPrompt(commentBody, issueCommentsContext);
-
-            log.info("Requesting AI to continue implementation for issue #{}", issueNumber);
-            // runToolImplementationLoop handles: AI call, context rounds, tool execution, retries
-            ToolImplementationLoopResult implementationResult = runToolImplementationLoop(
-                    session, userMessage, systemPrompt, workspaceDir, owner, repo, issueNumber, workingBranch);
-            boolean success = implementationResult.success();
-            String selectedContextBranch = implementationResult.selectedBranch();
-
-            // Answer-only follow-up. The session keeps PR_CREATED when it already
-            // has a pull request: an answer to a question must not erase that state.
-            if (implementationResult.answer() != null) {
-                sessionService.setStatus(session, session.getPrNumber() != null
-                        ? AgentSession.AgentSessionStatus.PR_CREATED
-                        : AgentSession.AgentSessionStatus.ANSWERED);
-                notificationService.postAnswerComment(owner, repo, issueNumber,
-                        implementationResult.answer().text());
-                log.info("Answered follow-up on issue #{} without repository changes", issueNumber);
-                return;
+            try (Workspace workspace = wsResult.workspace()) {
+                applyFollowUp(workspace, session, payload, defaultBranch, workingBranch);
             }
-
-            if (!success) {
-                sessionService.setStatus(session, AgentSession.AgentSessionStatus.PR_CREATED);
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        "🤖 **AI Agent**: Validation failed and I couldn't fix the issues. " +
-                        "Please check the tool output above and provide more guidance.");
-                return;
-            }
-
-            // Commit and push
-            boolean createNew = (branchName == null);
-            if (createNew) {
-                branchName = agentConfig.getBranchPrefix() + "issue-" + issueNumber;
-                sessionService.setBranchName(session, branchName);
-            }
-            String commitMessage = String.format("agent: follow-up for #%d", issueNumber);
-            boolean pushed = workspaceService.commitAndPush(workspaceDir, branchName, commitMessage,
-                    GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, createNew);
-            if (!pushed) {
-                repositoryClient.postIssueComment(owner, repo, issueNumber,
-                        "🤖 **AI Agent**: Tool execution succeeded but pushing changes failed.");
-                return;
-            }
-
-            // Create PR if not yet existing. Track the effective PR number in a
-            // local: setPrNumber persists to the DB but does not mutate our
-            // detached session, so session.getPrNumber() would read stale below.
-            ImplementationPlan latestPlan = implementationResult.plan();
-            Long prNumber = session.getPrNumber();
-            if (prNumber == null) {
-                String prTitle = String.format("AI Agent: %s (fixes #%d)", session.getIssueTitle(), issueNumber);
-                String prBody = promptBuilder.buildPrBody(issueNumber, latestPlan != null ? latestPlan
-                        : ImplementationPlan.builder().summary("Automated implementation").build());
-                prNumber = repositoryClient.createPullRequest(owner, repo, prTitle, prBody,
-                        branchName, createNew ? selectedContextBranch : defaultBranch);
-                sessionService.setPrNumber(session, prNumber);
-            }
-
-            sessionService.setStatus(session, AgentSession.AgentSessionStatus.PR_CREATED);
-            notificationService.postFollowUpSuccessComment(owner, repo, issueNumber,
-                    latestPlan, prNumber);
-            log.info("Successfully applied follow-up changes for issue #{}", issueNumber);
-
         } catch (Exception e) {
-            log.error("Failed to handle comment on issue #{}: {}", issueNumber, e.getMessage(), e);
+            log.error("Failed to handle comment on issue #{}: {}", issueNumber, e.getMessage());
             errorNotificationService.postInternalErrorComment(owner, repo, issueNumber,
                     "AI Agent",
                     "Please try again or mention me again with more details.", e);
@@ -476,19 +417,122 @@ public class IssueImplementationService {
                         session.getPrNumber() != null ? AgentSession.AgentSessionStatus.PR_CREATED
                                                       : AgentSession.AgentSessionStatus.FAILED);
             }
-        } finally {
-            if (workspaceDir != null) {
-                workspaceService.cleanupWorkspace(workspaceDir);
-            }
+            throw e;
         }
+    }
+
+    /** Runs the follow-up in the prepared workspace, then pushes it and opens a PR if there is none yet. */
+    private void applyFollowUp(Workspace workspace, AgentSession session, WebhookPayload payload,
+                               String defaultBranch, String workingBranch) {
+        String owner = payload.getRepository().getOwner().getLogin();
+        String repo = payload.getRepository().getName();
+        // A comment on a pull request carries the PR number here: PRs and issues share one
+        // number line, so the thread the user wrote in and the issue this session implements
+        // are two different numbers. Replies stay on the thread; the branch name, the commit
+        // message, the PR body and the agent context belong to the issue the session owns.
+        Long threadNumber = payload.getIssue().getNumber();
+        Long issueNumber = session.getIssueNumber();
+        String commentBody = payload.getComment().getBody();
+        String branchName = session.getBranchName();
+
+        String systemPrompt = resolveAgentSystemPrompt();
+        String issueCommentsContext = fetchIssueCommentsContext(owner, repo, threadNumber);
+        // The specification is not part of the persisted history, so after a compaction a
+        // follow-up would carry the whole discussion and no task at all. Re-read the issue the
+        // session implements — not the PR the comment may sit on — on every follow-up.
+        String userMessage  = promptBuilder.buildContinuationPrompt(
+                session.getIssueTitle(), fetchIssueBody(owner, repo, issueNumber),
+                commentBody, issueCommentsContext);
+
+        log.info("Requesting AI to continue implementation for issue #{}", issueNumber);
+        // The branch, the commit and the context belong to the issue; the replies stay on the
+        // thread the comment arrived on, which is the pull request when it is one.
+        AgentRunContext ctx = AgentRunContext.forFollowUp(
+                session, owner, repo, issueNumber, threadNumber, workspace, workingBranch);
+        // runToolImplementationLoop handles: AI call, context rounds, tool execution, retries
+        ToolImplementationLoopResult implementationResult = runToolImplementationLoop(
+                ctx, userMessage, systemPrompt);
+        boolean success = implementationResult.success();
+        String selectedContextBranch = implementationResult.selectedBranch();
+
+        // Answer-only follow-up. The session keeps PR_CREATED when it already
+        // has a pull request: an answer to a question must not erase that state.
+        if (implementationResult.answer() != null) {
+            sessionService.setStatus(session, session.getPrNumber() != null
+                    ? AgentSession.AgentSessionStatus.PR_CREATED
+                    : AgentSession.AgentSessionStatus.ANSWERED);
+            notificationService.postAnswerComment(owner, repo, threadNumber,
+                    implementationResult.answer().text());
+            log.info("Answered follow-up on issue #{} without repository changes", issueNumber);
+            return;
+        }
+
+        if (!success) {
+            sessionService.setStatus(session, AgentSession.AgentSessionStatus.PR_CREATED);
+            repositoryClient.postIssueComment(owner, repo, threadNumber,
+                    "🤖 **AI Agent**: Validation failed and I couldn't fix the issues. " +
+                    "Please check the tool output above and provide more guidance.");
+            return;
+        }
+
+        // Commit and push
+        boolean createNew = (branchName == null);
+        if (createNew) {
+            branchName = agentConfig.getBranchPrefix() + "issue-" + issueNumber;
+            sessionService.setBranchName(session, branchName);
+        }
+        String commitMessage = String.format("agent: follow-up for #%d", issueNumber);
+        boolean pushed = workspace.commitAndPush(branchName, commitMessage, createNew);
+        if (!pushed) {
+            repositoryClient.postIssueComment(owner, repo, threadNumber,
+                    "🤖 **AI Agent**: Tool execution succeeded but pushing changes failed.");
+            return;
+        }
+
+        // Create PR if not yet existing. Track the effective PR number in a
+        // local: setPrNumber persists to the DB but does not mutate our
+        // detached session, so session.getPrNumber() would read stale below.
+        ImplementationPlan latestPlan = implementationResult.plan();
+        Long prNumber = session.getPrNumber();
+        if (prNumber == null) {
+            String prTitle = String.format("AI Agent: %s (fixes #%d)", session.getIssueTitle(), issueNumber);
+            String prBody = promptBuilder.buildPrBody(issueNumber, latestPlan != null ? latestPlan
+                    : ImplementationPlan.builder().summary("Automated implementation").build());
+            prNumber = repositoryClient.createPullRequest(owner, repo, prTitle, prBody,
+                    branchName, createNew ? selectedContextBranch : defaultBranch);
+            sessionService.setPrNumber(session, prNumber);
+        }
+
+        sessionService.setStatus(session, AgentSession.AgentSessionStatus.PR_CREATED);
+        notificationService.postFollowUpSuccessComment(owner, repo, threadNumber,
+                latestPlan, prNumber);
+        log.info("Successfully applied follow-up changes for issue #{}", issueNumber);
     }
 
     // ---- helpers ---------------------------------------------------------
 
+    /**
+     * Body of the issue a session implements, for the follow-up prompt. Best effort: a provider
+     * that cannot answer leaves the specification block empty instead of failing the run.
+     */
+    private String fetchIssueBody(String owner, String repo, Long issueNumber) {
+        if (issueNumber == null) {
+            return "";
+        }
+        try {
+            Map<String, Object> details = repositoryClient.getIssueDetails(owner, repo, issueNumber);
+            Object body = details != null ? details.get("body") : null;
+            return body != null ? body.toString() : "";
+        } catch (Exception e) {
+            log.warn("Failed to fetch issue #{} for the follow-up prompt: {}", issueNumber, e.getMessage());
+            return "";
+        }
+    }
+
     private String fetchIssueCommentsContext(String owner, String repo, Long issueNumber) {
         try {
             List<Map<String, Object>> issueComments = repositoryClient.getIssueComments(owner, repo, issueNumber);
-            List<Map<String, Object>> humanIssueComments = filterBotAuthoredComments(issueComments);
+            List<Map<String, Object>> humanIssueComments = filterBotAuthoredComments(owner, issueComments);
             log.info("Fetched {} issue comments for issue #{} in {}/{}",
                     issueComments != null ? issueComments.size() : 0, issueNumber, owner, repo);
             if (issueComments != null && humanIssueComments.size() != issueComments.size()) {
@@ -503,42 +547,45 @@ public class IssueImplementationService {
         }
     }
 
-    private List<Map<String, Object>> filterBotAuthoredComments(List<Map<String, Object>> issueComments) {
+    /**
+     * Drops the comments the bot itself wrote, recognised by the author's id: {@code id} on
+     * Gitea, GitHub and GitLab, {@code account_id} on Bitbucket. When the bot's account cannot be
+     * resolved, nothing is dropped.
+     */
+    private List<Map<String, Object>> filterBotAuthoredComments(String owner, List<Map<String, Object>> issueComments) {
         if (issueComments == null || issueComments.isEmpty()) {
             return List.of();
         }
-        if (botUsername == null || botUsername.isBlank()) {
+        String botId;
+        try {
+            botId = repositoryPlatform.getUser(owner).id();
+        } catch (RuntimeException e) {
+            log.warn("Could not resolve the bot account, keeping all issue comments in context: {}", e.getMessage());
             return issueComments;
         }
         return issueComments.stream()
-                .filter(comment -> !botUsername.equalsIgnoreCase(extractCommentAuthor(comment)))
+                .filter(comment -> !botId.equals(extractCommentAuthorId(comment)))
                 .toList();
     }
 
-    private String extractCommentAuthor(Map<String, Object> comment) {
+    private String extractCommentAuthorId(Map<String, Object> comment) {
         if (comment == null) {
-            return "";
+            return null;
         }
-        String user = extractActorName(comment.get("user"));
-        if (!user.isBlank()) {
-            return user;
-        }
-        return extractActorName(comment.get("author"));
+        String user = extractActorId(comment.get("user"));
+        return user != null ? user : extractActorId(comment.get("author"));
     }
 
-    private String extractActorName(Object actor) {
-        if (actor instanceof String text) {
-            return text;
-        }
+    private String extractActorId(Object actor) {
         if (actor instanceof Map<?, ?> actorMap) {
-            for (String key : List.of("login", "username", "name", "display_name", "nickname")) {
-                Object value = actorMap.get(key);
-                if (value instanceof String text && !text.isBlank()) {
-                    return text;
+            for (String key : List.of("account_id", "id")) {
+                String id = WebhookPayload.Owner.of(actorMap.get(key), null).getId();
+                if (id != null) {
+                    return id;
                 }
             }
         }
-        return "";
+        return null;
     }
 
     private String resolveAgentSystemPrompt() {
@@ -570,12 +617,12 @@ public class IssueImplementationService {
 
     /**
      * Fetches any additional repository context requested by the AI.
-     * Context tools are run against the already-cloned {@code workspaceDir}.
+     * Context tools are run against the already-cloned {@code workspace}.
      */
     private String fetchRequestedContext(String owner, String repo, String ref,
                                          List<String> filePaths,
                                          List<ImplementationPlan.ToolRequest> toolRequests,
-                                         Path workspaceDir) {
+                                         Workspace workspace) {
         StringBuilder sb = new StringBuilder();
 
         if (filePaths != null && !filePaths.isEmpty()) {
@@ -583,7 +630,7 @@ public class IssueImplementationService {
             sb.append(fetchSpecificFiles(owner, repo, ref, filePaths));
         }
 
-        String toolOutput = executeRequestedContextTools(workspaceDir, toolRequests);
+        String toolOutput = executeRequestedContextTools(workspace, toolRequests);
         if (!toolOutput.isBlank()) {
             if (!sb.isEmpty()) sb.append("\n");
             sb.append("## Repository Tool Results\n").append(toolOutput);
@@ -593,7 +640,7 @@ public class IssueImplementationService {
     }
 
 
-    private String executeRequestedContextTools(Path workspaceDir,
+    private String executeRequestedContextTools(Workspace workspace,
                                                 List<ImplementationPlan.ToolRequest> toolRequests) {
         if (toolRequests == null || toolRequests.isEmpty()) {
             return "";
@@ -613,7 +660,7 @@ public class IssueImplementationService {
             ToolResult result = isMcpTool(toolRequest.getTool())
                     ? mcpOrchestrationService.executeTool(mcpConfiguration, mcpToolCatalog,
                     toolRequest.getTool(), toolRequest.getArgs())
-                    : toolExecutionService.executeContextTool(workspaceDir, toolRequest.getTool(), toolRequest.getArgs());
+                    : toolExecutionService.executeContextTool(workspace, toolRequest.getTool(), toolRequest.getArgs());
             sb.append("### `").append(toolRequest.getTool());
             if (toolRequest.getArgs() != null && !toolRequest.getArgs().isEmpty()) {
                 sb.append(" ").append(String.join(" ", toolRequest.getArgs()));

@@ -2,15 +2,19 @@ package org.remus.giteabot.prworkflow.deployment;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.admin.Bot;
 import org.remus.giteabot.admin.BotRepository;
-import org.remus.giteabot.admin.GitIntegration;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.prworkflow.PrWorkflowRun;
-import org.remus.giteabot.prworkflow.config.DeploymentTarget;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.prworkflow.config.entity.DeploymentTarget;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentRequest;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentResult;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentStatus;
+import org.remus.giteabot.prworkflow.deployment.model.DeploymentStrategyType;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowRun;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.repository.RepositoryType;
-import org.remus.giteabot.repository.WorkflowDispatchRequest;
+import org.remus.giteabot.repository.model.RepositoryType;
+import org.remus.giteabot.repository.model.WorkflowDispatchRequest;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -24,11 +28,11 @@ import static org.mockito.Mockito.when;
 class CiActionTriggerStrategyTest {
 
     private final BotRepository botRepository = mock(BotRepository.class);
-    private final GiteaClientFactory clientFactory = mock(GiteaClientFactory.class);
+    private final RepositoryPlatformFactory repositoryPlatformFactory = mock(RepositoryPlatformFactory.class);
     private final RepositoryApiClient apiClient = mock(RepositoryApiClient.class);
 
     private final CiActionTriggerStrategy strategy =
-            new CiActionTriggerStrategy(botRepository, clientFactory);
+            new CiActionTriggerStrategy(botRepository, repositoryPlatformFactory);
 
     private DeploymentRequest request(String configJson) {
         DeploymentTarget target = new DeploymentTarget();
@@ -59,7 +63,7 @@ class CiActionTriggerStrategyTest {
         integration.setUpdatedAt(Instant.now());
         bot.setGitIntegration(integration);
         when(botRepository.findByIdWithIntegrations(7L)).thenReturn(Optional.of(bot));
-        when(clientFactory.getApiClient(any())).thenReturn(apiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(apiClient);
     }
 
     @Test

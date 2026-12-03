@@ -1,11 +1,13 @@
 package org.remus.giteabot.agent.issueimpl;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.agent.model.ImplementationPlan;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolResult;
+import org.remus.giteabot.agent.tools.model.ToolDisplayBucket;
+import org.remus.giteabot.agent.tools.model.ToolResult;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.util.UrlRedaction;
 
 import java.util.EnumMap;
 import java.util.List;
@@ -16,15 +18,23 @@ import java.util.Map;
  * to keep users informed about the agent's activity.
  */
 @Slf4j
-@RequiredArgsConstructor
 public class IssueNotificationService {
 
     /** Maximum number of characters shown per tool argument in comments. */
     private static final int MAX_ARG_DISPLAY_CHARS = 40;
 
+    private final RepositoryPlatform repositoryPlatform;
     private final RepositoryApiClient repositoryClient;
     private final AiResponseParser responseParser;
     private final ToolCatalog catalog;
+
+    public IssueNotificationService(RepositoryPlatform repositoryPlatform, AiResponseParser responseParser,
+                                    ToolCatalog catalog) {
+        this.repositoryPlatform = repositoryPlatform;
+        this.repositoryClient = repositoryPlatform.getClient();
+        this.responseParser = responseParser;
+        this.catalog = catalog;
+    }
 
     /**
      * Posts the AI's thinking/reasoning as a comment on the issue, excluding JSON content.
@@ -137,18 +147,18 @@ public class IssueNotificationService {
             // isFile/isSilent/looksLikeMcp boolean checks. MCP and read-only tools
             // belong in "Context lookups", file tools in "File changes", everything
             // else (validation tools + unknown names) in "Will run".
-            Map<ToolCatalog.DisplayBucket, List<ImplementationPlan.ToolRequest>> bucketed =
-                    new EnumMap<>(ToolCatalog.DisplayBucket.class);
-            for (ToolCatalog.DisplayBucket bucket : ToolCatalog.DisplayBucket.values()) {
+            Map<ToolDisplayBucket, List<ImplementationPlan.ToolRequest>> bucketed =
+                    new EnumMap<>(ToolDisplayBucket.class);
+            for (ToolDisplayBucket bucket : ToolDisplayBucket.values()) {
                 bucketed.put(bucket, new java.util.ArrayList<>());
             }
             for (ImplementationPlan.ToolRequest req : requests) {
                 bucketed.get(catalog.bucketOf(req.getTool())).add(req);
             }
 
-            appendBucket(comment, "🔎 **Context lookups**", bucketed.get(ToolCatalog.DisplayBucket.CONTEXT));
-            appendBucket(comment, "✏️ **File changes**", bucketed.get(ToolCatalog.DisplayBucket.MUTATION));
-            appendBucket(comment, "🔧 **Will run**", bucketed.get(ToolCatalog.DisplayBucket.VALIDATION));
+            appendBucket(comment, "🔎 **Context lookups**", bucketed.get(ToolDisplayBucket.CONTEXT));
+            appendBucket(comment, "✏️ **File changes**", bucketed.get(ToolDisplayBucket.MUTATION));
+            appendBucket(comment, "🔧 **Will run**", bucketed.get(ToolDisplayBucket.VALIDATION));
         }
 
         try {
@@ -171,7 +181,7 @@ public class IssueNotificationService {
                     ? " `[" + toolRequest.getId() + "]`" : "";
             comment.append("🔧 **Tool Execution**").append(id).append(": `").append(toolRequest.getTool());
             if (toolRequest.getArgs() != null && !toolRequest.getArgs().isEmpty()) {
-                comment.append(" ").append(String.join(" ", toolRequest.getArgs()));
+                comment.append(" ").append(UrlRedaction.redactAll(String.join(" ", toolRequest.getArgs())));
             }
             comment.append("`\n\n");
 
@@ -199,7 +209,7 @@ public class IssueNotificationService {
      */
     public void postSuccessComment(String owner, String repo, Long issueNumber,
                                     ImplementationPlan plan, Long prNumber) {
-        String prRef = repositoryClient.formatPullRequestReference(prNumber);
+        String prRef = repositoryPlatform.formatPullRequestReference(prNumber);
         String summary = (plan != null && plan.getSummary() != null) ? plan.getSummary() : "(no summary)";
         String successComment = String.format(
                 """
@@ -252,7 +262,7 @@ public class IssueNotificationService {
      */
     public void postFollowUpSuccessComment(String owner, String repo, Long issueNumber,
                                             ImplementationPlan plan, Long prNumber) {
-        String prRef = repositoryClient.formatPullRequestReference(prNumber);
+        String prRef = repositoryPlatform.formatPullRequestReference(prNumber);
         String summary = (plan != null && plan.getSummary() != null) ? plan.getSummary() : "(no summary)";
         String updateComment = String.format(
                 """
@@ -285,7 +295,9 @@ public class IssueNotificationService {
         if (toolReq.getArgs() != null && !toolReq.getArgs().isEmpty()) {
             comment.append(" ");
             // Truncate individual args to avoid dumping large content in comments
+            // Pre-signed URLs carry credentials in the query string.
             comment.append(toolReq.getArgs().stream()
+                    .map(UrlRedaction::redactAll)
                     .map(a -> a.length() > MAX_ARG_DISPLAY_CHARS
                             ? a.substring(0, MAX_ARG_DISPLAY_CHARS) + "…" : a)
                     .reduce((a, b) -> a + " " + b)

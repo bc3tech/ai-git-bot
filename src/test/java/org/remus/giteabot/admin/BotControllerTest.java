@@ -1,16 +1,20 @@
 package org.remus.giteabot.admin;
 
 import org.junit.jupiter.api.Test;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.config.TestMessageSources;
 import org.remus.giteabot.prworkflow.config.WorkflowConfigurationService;
-import org.remus.giteabot.systemsettings.BotToolConfiguration;
 import org.remus.giteabot.systemsettings.BotToolConfigurationService;
-import org.remus.giteabot.systemsettings.BotToolSelectionRow;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
-import org.remus.giteabot.systemsettings.McpConfiguration;
 import org.remus.giteabot.systemsettings.McpConfigurationService;
-import org.remus.giteabot.systemsettings.McpToolSelectionRow;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
 import org.remus.giteabot.systemsettings.SystemPromptService;
+import org.remus.giteabot.systemsettings.entity.BotToolConfiguration;
+import org.remus.giteabot.systemsettings.entity.McpConfiguration;
+import org.remus.giteabot.systemsettings.model.BotToolSelectionRow;
+import org.remus.giteabot.systemsettings.model.McpToolSelectionRow;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 
@@ -38,15 +42,8 @@ class BotControllerTest {
                 botToolConfigurationService,
                 botToolSelectionService,
                 mock(WorkflowConfigurationService.class),
-                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class), messageSource());
-    }
-
-    private static org.springframework.context.MessageSource messageSource() {
-        org.springframework.context.support.ResourceBundleMessageSource ms =
-                new org.springframework.context.support.ResourceBundleMessageSource();
-        ms.setBasename("messages");
-        ms.setDefaultEncoding("UTF-8");
-        return ms;
+                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class),
+                mock(RepositoryPlatformFactory.class), TestMessageSources.messages());
     }
 
     @Test
@@ -69,7 +66,11 @@ class BotControllerTest {
         AiIntegrationService aiIntegrationService = mock(AiIntegrationService.class);
         GitIntegrationService gitIntegrationService = mock(GitIntegrationService.class);
         when(aiIntegrationService.findAll()).thenReturn(List.of(new AiIntegration()));
-        when(gitIntegrationService.findAll()).thenReturn(List.of(new GitIntegration()));
+        GitIntegration git = new GitIntegration();
+        git.setId(3L);
+        when(gitIntegrationService.findAll()).thenReturn(List.of(git));
+        RepositoryPlatformFactory platformFactory = mock(RepositoryPlatformFactory.class);
+        when(platformFactory.findCachedUsernames(List.of(git))).thenReturn(java.util.Map.of(3L, "ai_bot"));
         BotController controller = new BotController(
                 mock(BotService.class),
                 aiIntegrationService,
@@ -80,7 +81,8 @@ class BotControllerTest {
                 mock(BotToolConfigurationService.class),
                 mock(BotToolSelectionService.class),
                 mock(WorkflowConfigurationService.class),
-                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class), messageSource());
+                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class),
+                platformFactory, TestMessageSources.messages());
 
         org.springframework.ui.Model model = new org.springframework.ui.ExtendedModelMap();
         String view = controller.newForm(model);
@@ -88,18 +90,20 @@ class BotControllerTest {
         assertEquals("bots/form", view);
         assertEquals(Boolean.FALSE, model.getAttribute("missingAiIntegration"));
         assertEquals(Boolean.FALSE, model.getAttribute("missingGitIntegration"));
+        // The dropdown names each integration's account as far as it has been resolved.
+        assertEquals(java.util.Map.of(3L, "ai_bot"), model.getAttribute("gitUsernames"));
     }
 
     @Test
     void newForm_exposesIssueWorkflowConfigurations() {
         WorkflowConfigurationService workflowConfigurationService =
                 mock(WorkflowConfigurationService.class);
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration issueDefault =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration issueDefault =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         issueDefault.setId(11L);
-        issueDefault.setKind(org.remus.giteabot.prworkflow.config.WorkflowConfigurationKind.ISSUE);
+        issueDefault.setKind(org.remus.giteabot.prworkflow.config.model.WorkflowConfigurationKind.ISSUE);
         when(workflowConfigurationService.findDefault(
-                org.remus.giteabot.prworkflow.config.WorkflowConfigurationKind.ISSUE))
+                org.remus.giteabot.prworkflow.config.model.WorkflowConfigurationKind.ISSUE))
                 .thenReturn(Optional.of(issueDefault));
         BotController controller = new BotController(
                 mock(BotService.class),
@@ -111,7 +115,8 @@ class BotControllerTest {
                 mock(BotToolConfigurationService.class),
                 mock(BotToolSelectionService.class),
                 workflowConfigurationService,
-                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class), messageSource());
+                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class),
+                mock(RepositoryPlatformFactory.class), TestMessageSources.messages());
 
         org.springframework.ui.Model model = new org.springframework.ui.ExtendedModelMap();
         String view = controller.newForm(model);
@@ -138,20 +143,21 @@ class BotControllerTest {
         when(aiIntegrationService.findById(1L)).thenReturn(Optional.of(new AiIntegration()));
         when(gitIntegrationService.findById(2L)).thenReturn(Optional.of(new GitIntegration()));
         when(systemPromptService.findById(3L))
-                .thenReturn(Optional.of(new org.remus.giteabot.systemsettings.SystemPrompt()));
+                .thenReturn(Optional.of(new org.remus.giteabot.systemsettings.entity.SystemPrompt()));
         when(botToolConfigurationService.findById(4L))
                 .thenReturn(Optional.of(new BotToolConfiguration()));
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration issueConfiguration =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration issueConfiguration =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         issueConfiguration.setId(9L);
-        issueConfiguration.setKind(org.remus.giteabot.prworkflow.config.WorkflowConfigurationKind.ISSUE);
+        issueConfiguration.setKind(org.remus.giteabot.prworkflow.config.model.WorkflowConfigurationKind.ISSUE);
         when(workflowConfigurationService.findById(9L)).thenReturn(Optional.of(issueConfiguration));
         BotController controller = new BotController(
                 botService, aiIntegrationService, gitIntegrationService, systemPromptService,
                 mock(McpConfigurationService.class), mock(McpToolSelectionService.class),
                 botToolConfigurationService, mock(BotToolSelectionService.class),
                 workflowConfigurationService,
-                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class), messageSource());
+                mock(org.remus.giteabot.prworkflow.config.DeploymentTargetService.class),
+                mock(RepositoryPlatformFactory.class), TestMessageSources.messages());
 
         Bot bot = new Bot();
         String view = controller.save(bot, 1L, 2L, 3L, null, 4L, null, 9L, null, false,

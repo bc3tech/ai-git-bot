@@ -7,15 +7,17 @@ AI-Git-Bot has two issue-driven agents for administrators to enable on bots:
 | **Coding bot** | Issues that are ready to implement | Assign the bot to an issue | Feature branch, commit, and pull request |
 | **Writer bot** | Vague or incomplete issues | Assign the writer bot to an issue | Clarifying questions or a new improved issue |
 
-Issue agents require issue webhooks and assignment events. They are supported for **Gitea, GitHub, and GitLab**. Bitbucket Cloud is PR-review only.
+Issue agents require issue webhooks and assignment events. They are supported for **Gitea, GitHub, and GitLab**. Bitbucket Cloud and Azure DevOps are PR-review only.
 
 ## Choosing the right agent
 
 Use the **coding agent** when the issue already describes a clear implementation, acceptance criteria, and expected tests. It can edit files, run validation, push a branch, and open a PR.
 
-Use the **writer agent** when an issue is ambiguous, contradictory, too broad, or missing testable outcomes. It reads repository and issue context, asks the original author follow-up questions when needed, and creates a linked issue titled `AI Created Issue: <original title>` when the draft is ready.
+Use the **writer agent** when an issue is ambiguous, contradictory, too broad, or missing testable outcomes. It reads repository and issue context, asks follow-up questions when needed, and creates a linked issue titled `AI Created Issue: <original title>` when the draft is ready.
 
 Writer bots do not mutate repositories. If a coding-agent session already exists for an issue, the writer bot will not start a competing workflow on the same issue.
+
+When the writer is assigned, it also reads the comments already on the issue. Answers to open questions or assumptions in the issue body — for example on an issue the writer drafted earlier — are folded into the new draft instead of being asked again. The bot's own comments are left out, and so are comments from users outside the bot's **User Whitelist** (without a whitelist, every commenter counts). Long discussions are cut to `agent.context.max-issue-comments-chars` (oldest comments first) and single comments to `agent.context.max-single-issue-comment-chars`.
 
 ## What operators and users see
 
@@ -32,7 +34,7 @@ flowchart LR
 
 Both agents post visible progress, error, and completion comments on the issue. Repository context gathering is not posted publicly. For the coding agent, build/test output may be posted when validation fails so users can understand why the bot is retrying.
 
-Treat the model's text in those comments as unreviewed output: an answer is published verbatim, so a model that read a file (a `.env`, a config with credentials) can quote it, and any `@name` it writes lands in a public comment. The bot ignores webhook events from its own user (`BotWebhookService#isBotUser`, checked in every platform handler), so a self-mention cannot make it respond to its own comment.
+Treat the model's text in those comments as unreviewed output: an answer is published verbatim, so a model that read a file (a `.env`, a config with credentials) can quote it, and any `@name` it writes lands in a public comment. The bot ignores webhook events from its own user (`BotIdentity#triggered`, set by every provider's webhook translator and enforced once in `WebhookEventDispatcher`), so a self-mention cannot make it respond to its own comment.
 
 ## How a coding run ends
 
@@ -123,6 +125,8 @@ GitHub issue webhooks normally do not include a branch ref. Coding-agent work st
 
 For public repositories, use the bot form's **User Whitelist** to restrict who can trigger AI-spending interactions.
 
+Without a whitelist, anyone who can comment can steer the coding agent. A comment that mentions the bot, on the issue or on the pull request the agent opened, starts a follow-up run that changes the code and pushes it to the agent's branch, whoever wrote the comment. Review the agent's pull requests before merging them, and set a whitelist wherever untrusted users can comment. See [PR Workflows → Trigger conditions](PR_WORKFLOWS.md#trigger-conditions).
+
 ## Configuration reference
 
 Common issue-agent settings can be set as environment variables or Spring properties:
@@ -140,6 +144,7 @@ Common issue-agent settings can be set as environment variables or Spring proper
 | `AGENT_CONTEXT_MAX_SINGLE_ISSUE_COMMENT_CHARS` | `agent.context.max-single-issue-comment-chars` | `4000` | Coding | Per-comment context budget |
 | `AGENT_VALIDATION_ENABLED` | `agent.validation.enabled` | `true` | Coding | Require build/test validation before finishing |
 | `AGENT_VALIDATION_TOOL_TIMEOUT_SECONDS` | `agent.validation.tool-timeout-seconds` | `300` | Coding | Timeout for each build/test/validation command, including `execute` scripts |
+| `AGENT_VALIDATION_ALLOW_YARN_INSTALL` | `agent.validation.allow-yarn-install` | `false` | Coding | Let the `yarn` tool install Yarn Classic through npm when the image has no Corepack or Yarn |
 | `AGENT_BUDGET_MAX_ROUNDS` | `agent.budget.max-rounds` | `20` | Both | Maximum agent loop rounds |
 | `AGENT_BUDGET_MAX_CONTENT_ROUNDS` | `agent.budget.max-context-rounds` | `10` | Both | Maximum context-only rounds |
 | `AGENT_BUDGET_MAX_CONTEXT_TOOL_REQUESTS_PER_ROUND` | `agent.budget.max-context-tool-requests-per-round` | `10` | Coding | Context-tool requests per AI round |
@@ -147,6 +152,8 @@ Common issue-agent settings can be set as environment variables or Spring proper
 | `AGENT_BUDGET_MAX_VALIDATION_RETRIES` | `agent.budget.max-validation-retries` | `10` | Coding | AI correction attempts after validation failure |
 | `AGENT_BUDGET_MAX_HISTORY_CHARS` | `agent.budget.max-history-chars` | `180000` | Both | Maximum characters for agent conversation history |
 | `AGENT_BUDGET_MAX_TOOL_RESULT_CHARS` | `agent.budget.max-tool-result-chars` | `8000` | Both | Maximum characters for tool execution results |
+| `AGENT_SESSION_COMPACT_THRESHOLD_CHARS` | `agent.session.compact-threshold-chars` | `80000` | Both | Persisted session size that triggers compaction |
+| `AGENT_SESSION_COMPACT_KEEP_MESSAGES` | `agent.session.compact-keep-messages` | `8` | Both | Messages retained after a compaction |
 | `AGENT_TRIAGE_MAX_TOOL_ROUNDS` | `agent.triage.max-tool-rounds` | `5` | Triage | Context-gathering rounds before a routing decision is required |
 | `AGENT_TRIAGE_MAX_INITIAL_TREE_FILES` | `agent.triage.max-initial-tree-files` | `100` | Triage | Repository tree entries in the initial triage prompt |
 | `AGENT_WRITER_MAX_TOOL_ROUNDS` | `agent.writer.max-tool-rounds` | `5` | Writer | Repository-context rounds before the wrap-up round requires an answer |
@@ -174,7 +181,9 @@ services:
 
 The coding agent can inspect the repository, edit files, and ask to run validation tools that are enabled for the bot. Validation output is visible on the issue when it fails; successful file edits are not posted as public tool logs.
 
-The default validation tool allow-list includes Maven, Gradle, npm/Node, Go, Cargo/Rust, Python/pip, Make, gcc/g++, Ruby/Bundler, and .NET. The application Docker image is expected to contain those tools. If your image does not, adjust `agent.validation.available-tools` and the bot's **Tool Configuration** so the model only sees commands that can run.
+The default validation tool allow-list includes Maven, Gradle, npm, Yarn, Go, Cargo/Rust, Python/pip, Make, gcc/g++, Ruby/Bundler, and .NET. The application Docker image is expected to contain those tools. If your image does not, adjust `agent.validation.available-tools` and the bot's **Tool Configuration** so the model only sees commands that can run.
+
+`npm` and `yarn` are separate tools. The tool layer detects the checkout's package manager (`packageManager` in `package.json`, `yarn.lock`, a committed `yarnPath`, `package-lock.json`) and refuses `npm` in a Yarn-managed repository, so it cannot ignore `yarn.lock` or create a `package-lock.json`; symmetrically it refuses `yarn` in an npm-managed or unmarked workspace, where it would create a `yarn.lock`. `yarn` activates the version the project pins through Corepack (or runs a committed release); Yarn Classic may be installed through npm only when `agent.validation.allow-yarn-install=true`. See [Coding Agent → Yarn projects](CODING_AGENT.md#yarn-projects-yarn).
 
 Repositories without a conventional build command — documentation-only, CI/CD and infrastructure repositories — can use the **`execute`** validation tool instead. Once it is enabled in the bot's **Tool Configuration**, the agent runs a script committed inside the checkout, addressed by its repository-relative path (`execute scripts/validate.sh`). Exit code `0` means validation passed; any non-zero exit code fails validation and returns the script's stdout/stderr to the model. The path is resolved against the workspace, so absolute paths, `..` traversal and symlinked directories are rejected, the script is executed directly rather than through a shell, and it must be committed with the executable bit. The script must also still match the committed version — `execute` refuses a script the run has changed, so the agent cannot edit the script that validates it. `execute` is additive — it never replaces the built-in tooling. See [Coding Agent → Custom validation scripts](CODING_AGENT.md#custom-validation-scripts-execute).
 
@@ -182,15 +191,39 @@ Build/test workflows can auto-detect common project types from files such as `po
 
 ## Tool-calling mode
 
-For **AI Integrations**, **Enable native tool calling** is on by default and recommended for frontier models. Turn it off only when a provider/model behaves poorly in agentic workflows; this forces the legacy JSON-in-prompt fallback. llama.cpp always uses legacy mode. See [TOOL_CALLING.md](TOOL_CALLING.md) for the troubleshooting playbook.
+For **AI Integrations**, **Enable native tool calling** is on by default and recommended for frontier models. Turn it off only when a provider/model behaves poorly in agentic workflows; this forces the legacy JSON-in-prompt fallback. llama.cpp always uses legacy mode. **Test connection** on the form checks both the connection and, when native tool calling is on, whether the model actually calls a tool. See [TOOL_CALLING.md](TOOL_CALLING.md) for the troubleshooting playbook.
 
 ## Model flavors
 
-An **AI Integration** can carry a **model flavor** that tweaks the provider request without changing the model. The field is only shown when the selected provider offers flavors; today that is the OpenAI integration, which offers **Standard** (no extra request fields) and **No reasoning effort** (sends `reasoning_effort: "none"`). The second flavor exists for reasoning models such as `gpt-5.6-sol` served through a gateway that injects a default `reasoning_effort`: on `/v1/chat/completions` such models refuse native function tools unless `reasoning_effort` is explicitly `none`. Keep **Standard** unless the provider reports exactly that `400` error. Unknown or blank flavors degrade to **Standard** and never break a workflow.
+An **AI Integration** can carry a **model flavor** that tweaks the provider request without changing the model. The field is only shown when the selected provider offers flavors; today that is the OpenAI integration, which offers **Standard** (no extra request fields) and **No reasoning effort** (sends `reasoning_effort: "none"`). The second flavor exists for reasoning models such as `gpt-6-luna` served through a gateway that injects a default `reasoning_effort`: on `/v1/chat/completions` such models refuse native function tools unless `reasoning_effort` is explicitly `none`. Only use it with models that accept `none`; `gpt-6.1-sol`, for example, supports `low` to `max` only. Keep **Standard** unless the provider reports exactly that `400` error. Unknown or blank flavors degrade to **Standard** and never break a workflow.
+
+Flavors stay a property of the *request shape*, identical for every model of the provider. They deliberately do not encode model-specific reasoning vocabularies — see below.
+
+## chat_template_kwargs
+
+`chat_template_kwargs` is an extension of OpenAI-compatible serving frameworks (vLLM hands the object to the model's Jinja chat template; llama.cpp's server and gateways have equivalents). It is not part of the OpenAI API and not a property of the bot's model abstraction, so it is configured as a **provider-scoped property**, not as an entity column, an admin-form field or a flavor:
+
+    openai.chat-template-kwargs='{"enable_thinking":true,"reasoning_effort":"low"}'
+    # env: OPENAI_CHAT_TEMPLATE_KWARGS
+
+`OpenAiProperties` (`config/`) parses it once at startup and fails the start on malformed JSON; `OpenAiProviderMetadata#createClient` hands the parsed map to `OpenAiClient`, which writes it into every request body. Blank means "send nothing", so the server's own `--default-chat-template-kwargs` apply.
+
+The value is opaque on purpose, because the vocabulary belongs to the served model's template and differs per family — a JSON object keeps all of these expressible without touching this codebase:
+
+| Template | Value type | Example |
+|---|---|---|
+| Qwen-style | string effort | `{"enable_thinking": true, "reasoning_effort": "low"}` |
+| numeric-effort templates | number | `{"reasoning_effort": 2}` |
+| boolean-only templates | boolean | `{"enable_thinking": false}` |
+| nested switches | object | `{"thinking": {"budget": 1024}}` |
+
+JSON types survive end to end (a template expecting `2` receives a number, not `"2"`). A wrong *value* can only be judged by the template: vLLM answers `400 Unexpected reasoning effort ...` and names the accepted set (Qwen templates accept `xhigh`, `medium`, `low`). The request-side override wins over the server default because vLLM merges `--default-chat-template-kwargs` underneath the request's object.
+
+Because the setting is global to the provider, one endpoint can keep serving a full-effort code agent for interactive clients while this bot's reviews run at the level configured here.
 
 ## Prompt caching
 
-For Anthropic **AI Integrations**, **Enable prompt caching** is on by default. Agentic loops re-send the whole prompt prefix (system prompt, diff, previous tool results) on every round; caching marks breakpoints so repeated prefixes are billed as cache reads at roughly 1/10 of the input price, cutting review cost to a fraction. The Usage page records the raw provider figures — input tokens are the total processed (uncached + cache write + cache read, matching the Anthropic console) with separate **Cache write** / **Cache read** columns, so cache hits are directly visible. Other providers ignore the switch and record zeros in the cache columns.
+For Anthropic **AI Integrations**, **Enable prompt caching** is on by default. Agentic loops re-send the whole prompt prefix (system prompt, diff, previous tool results) on every round; caching marks breakpoints so repeated prefixes are billed as cache reads at roughly 1/10 of the input price, cutting review cost to a fraction. The Workflow runs page records the raw provider figures — input tokens are the total processed (uncached + cache write + cache read, matching the Anthropic console) with separate **Cache write** / **Cache read** figures and a cache hit rate per run and per AI interaction, so cache hits are directly visible. Other providers ignore the switch and record zeros in the cache columns.
 
 ## Security considerations
 
@@ -209,7 +242,7 @@ For Anthropic **AI Integrations**, **Enable prompt caching** is on by default. A
 - Coding works best for focused issues. Broad refactors and multi-system changes may be incomplete.
 - Validation can retry only within configured budgets. If retries are exhausted, the bot reports the failure instead of silently continuing.
 - The coding agent can edit dependency files, but it cannot guarantee external package availability or credentials.
-- Writer sessions that need missing business context wait for the original issue author; comments from other users do not continue that waiting step.
+- Writer sessions that need missing business context wait for an answer. Any user on the bot's **User Whitelist** may answer — not only the issue author, which matters on an issue the writer created itself, whose author is the bot. Without a whitelist, every user may answer; the bot's own comments never count.
 
 ## Ollama Limitations
 

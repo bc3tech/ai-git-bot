@@ -37,14 +37,13 @@
                             <tr th:each="integration : ${integrations}">
                                 <td th:text="${integration.name}"></td>
                                 <td>
-                                    <span class="badge bg-secondary" th:text="${integration.providerType}"></span>
+                                    <span class="badge bg-secondary" th:text="${integration.providerType?.displayName}"></span>
                                 </td>
                                 <td th:text="${integration.apiUrl}"></td>
                                 <td th:text="${integration.model}"></td>
                                 <td th:text="${integration.maxTokens}"></td>
                                 <td>
-                                    <span th:if="${integration.createdAt != null}"
-                                          th:text="${#temporals.format(integration.createdAt, 'yyyy-MM-dd HH:mm')}"></span>
+                                    <time th:replace="~{fragments/time :: instant(${integration.createdAt}, 'datetime')}"></time>
                                 </td>
                                 <td>
                                     <div class="btn-group-with-gap btn-group-sm">

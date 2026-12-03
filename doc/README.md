@@ -6,7 +6,7 @@ Welcome! The documentation is organized by **who you are**. Pick your role and s
 
 ## 👤 Users — *I work with the Git platform, a bot is already set up for me*
 
-You interact with AI-Git-Bot entirely through Gitea / GitHub / GitLab / Bitbucket — assigning issues, requesting reviews, and mentioning the bot in comments.
+You interact with AI-Git-Bot entirely through Gitea / GitHub / GitLab / Bitbucket / Azure DevOps — assigning issues, requesting reviews, and mentioning the bot in comments.
 
 | Document | What it covers |
 |---|---|
@@ -25,7 +25,7 @@ You run the software, connect it to your Git hosts and AI providers, and configu
 | [Deployment](DEPLOYMENT.md) | Docker Compose deployment, environment variables, production setup |
 | [Secret References](SECRET_REFERENCES.md) | Keeping credentials out of configuration with `${env:NAME}` references: syntax, resolution, whitelist and reserved names |
 | [Admin Guide](USER_GUIDE.md) | The admin web UI: creating bots, AI integrations, Git integrations, workflow configurations, interface language |
-| [Migration 1.0 → 1.1](MIGRATION_1.0_TO_1.1.md) · [Migration 1.6 → 1.7](MIGRATION_1.6_TO_1.7.md) · [Migration 1.12 → 1.13](MIGRATION_1.12_TO_1.13.md) | Upgrade notes between releases |
+| [Migration 1.0 → 1.1](MIGRATION_1.0_TO_1.1.md) · [Migration 1.6 → 1.7](MIGRATION_1.6_TO_1.7.md) · [Migration 1.12 → 1.13](MIGRATION_1.12_TO_1.13.md) · [Migration 1.31 → 1.32](MIGRATION_1.31_TO_1.32.md) · [Migration 1.33 → 1.34](MIGRATION_1.33_TO_1.34.md) | Upgrade notes between releases |
 
 ### Connect a Git provider
 
@@ -35,6 +35,7 @@ You run the software, connect it to your Git hosts and AI providers, and configu
 | [GitHub Setup](GITHUB_SETUP.md) | Bot user, permissions, PAT tokens, webhooks for GitHub / GitHub Enterprise |
 | [GitLab Setup](GITLAB_SETUP.md) | Bot user, permissions, PAT tokens, webhooks for GitLab |
 | [Bitbucket Setup](BITBUCKET_SETUP.md) | API tokens and webhook configuration for Bitbucket Cloud |
+| [Azure DevOps Setup](AZURE_DEVOPS_SETUP.md) | PATs, the organization/project/repository address format, and Service Hook configuration for Azure DevOps |
 
 ### Connect an AI provider
 
@@ -53,10 +54,13 @@ Cloud providers (Anthropic, OpenAI, Google AI / Gemini) only need an API key —
 | [PR Workflows](PR_WORKFLOWS.md) | **Start here.** What each workflow solves and the shared setup: workflow configurations, triggers, running workflows |
 | [PR Review](PR_WORKFLOWS_REVIEW.md) | The default, always-on AI code review |
 | [Agentic PR Review](PR_WORKFLOWS_AGENTIC_REVIEW.md) | A deeper review where the bot explores the codebase first; optional approve / request-changes |
+| [Feedback on agentic reviews](WORKFLOW_FEEDBACK.md) | Reviewers judge findings and assessments through Git comments; no AI call, no re-run |
+| [Lessons for agentic reviews](WORKFLOW_LESSONS.md) | Maintainers turn corrections into versioned, Git-managed lessons; explicit activation only; active lessons reach later relevant agentic reviews |
 | [Unit Tests](PR_WORKFLOWS_UNIT_TEST.md) | Auto-generated unit tests for the PR diff, run with your project's own toolchain |
 | [Full-Stack QA](PR_WORKFLOWS_E2E.md) | Generated Playwright tests run against a per-PR preview |
 | [README Sync](PR_WORKFLOWS_README_SYNC.md) | Keeps README and Markdown docs in sync with code changes |
 | [i18n Coverage](PR_WORKFLOWS_I18N_COVERAGE.md) | Drafts missing translations across locale files against a baseline locale |
+| [Glob patterns](GLOB_PATTERNS.md) | The one pattern syntax (`.gitignore` rules) behind every file-pattern setting |
 | [Issue Triage](ISSUE_TRIAGE.md) | Routes new issues to the right assignee (person, bot, or `none`) with an editable prompt |
 
 > Preview/execution environments, MCP servers, and tool-calling are being

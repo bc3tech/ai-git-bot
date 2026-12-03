@@ -4,7 +4,7 @@
 # therefore architecture independent, so there is no point in running Maven
 # under QEMU emulation when cross-building the linux/arm64 image. On a native
 # arm64 builder $BUILDPLATFORM already *is* linux/arm64, so nothing changes.
-FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk-alpine AS build
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk-alpine AS build
 
 WORKDIR /app
 
@@ -35,7 +35,7 @@ RUN BUILD_FINGERPRINT=$(find pom.xml src prompts -type f -exec sha256sum {} + | 
 # This stage is built for the *target* platform. Both linux/amd64 and
 # linux/arm64 are supported; see the k6 step below for the only toolchain
 # component that needs an architecture-specific install path.
-FROM eclipse-temurin:21-jre-noble
+FROM eclipse-temurin:25-jre-noble
 
 # Provided automatically by BuildKit ("amd64" / "arm64"), but has to be
 # re-declared inside the stage to be consumable by RUN instructions.
@@ -48,11 +48,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CYPRESS_CACHE_FOLDER=/home/appuser/.cache/Cypress \
     PLAYWRIGHT_BROWSERS_PATH=/home/appuser/.cache/ms-playwright \
     NPM_CONFIG_PREFIX=/usr/local \
-    NODE_PATH=/usr/local/lib/node_modules
+    NODE_PATH=/usr/local/lib/node_modules \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    COREPACK_ENABLE_AUTO_PIN=0
 
 # ---------------------------------------------------------------------------
 # Base utilities + AI-agent build toolchain
-# (Java/Maven, Python, Go, C/C++, Ruby — Node.js, .NET, k6 and Rust are
+# (Java/Maven, Python, Go, C/C++, Ruby — Node.js, .NET, k6, Rust and ripgrep are
 # installed below from upstream channels to get current versions and avoid
 # the patchy Ubuntu repos.)
 # ---------------------------------------------------------------------------
@@ -71,12 +73,15 @@ RUN set -eux; \
         golang-go \
         gcc g++ make cmake \
         ruby ruby-bundler \
+        sudo \
         ubuntu-keyring \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
 # Node.js 22 LTS (NodeSource) — required by Playwright, Cypress and the
-# scaffolded `npx` commands the PR-workflow tools issue.
+# scaffolded `npx` commands the PR-workflow tools issue. Corepack ships with
+# Node and is enabled below, so the coding agent can run the Yarn version a
+# repository pins in `packageManager` instead of whatever Yarn the image has.
 # ---------------------------------------------------------------------------
 ARG PNPM_VERSION=10.11.0
 RUN set -eux; \
@@ -88,8 +93,8 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     node --version; \
     npm --version; \
-    npm install -g "pnpm@${PNPM_VERSION}"; \
-    pnpm --version
+    corepack --version; \
+    corepack enable
 
 # ---------------------------------------------------------------------------
 # .NET 10 SDK (Microsoft package feed)
@@ -144,6 +149,29 @@ RUN pip3 install --no-cache-dir pytest requests && \
     pytest --version
 
 # ---------------------------------------------------------------------------
+# ripgrep used by the searchtool (as known under the tool names: ripgrep, rg, grep)
+#
+# The official release tarball for the build architecture, pinned by the
+# SHA-256 published next to it on the GitHub release. When bumping
+# RIPGREP_VERSION, update both checksums from the release's .sha256 files,
+# and the same version and x86_64 checksum in .github/workflows/ci.yml.
+# ---------------------------------------------------------------------------
+ARG RIPGREP_VERSION=16.0.0
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) rg_arch="x86_64";  rg_sha256="165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03" ;; \
+      arm64) rg_arch="aarch64"; rg_sha256="0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740" ;; \
+      *) echo "Unsupported TARGETARCH '${TARGETARCH}' — cannot install ripgrep." >&2; exit 1 ;; \
+    esac; \
+    rg_dir="ripgrep-${RIPGREP_VERSION}-${rg_arch}-unknown-linux-gnu"; \
+    curl -fsSL -o /tmp/ripgrep.tar.gz \
+        "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/${rg_dir}.tar.gz"; \
+    echo "${rg_sha256}  /tmp/ripgrep.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/ripgrep.tar.gz -C /usr/bin --strip-components=1 "${rg_dir}/rg"; \
+    rm /tmp/ripgrep.tar.gz; \
+    rg --version
+
+# ---------------------------------------------------------------------------
 # App user — UID/GID 1000 are conventional but some base images (Ubuntu 23.04+,
 # certain Eclipse Temurin variants) ship a pre-existing `ubuntu` account at
 # 1000:1000. Remove that placeholder before recreating our own `appuser` so
@@ -162,6 +190,60 @@ RUN set -eux; \
     useradd -m -u 1000 -g appgroup -s /bin/bash appuser; \
     mkdir -p /app /app/prompts; \
     chown -R appuser:appgroup /app /home/appuser
+
+# ---------------------------------------------------------------------------
+# execute-code sandbox identity
+#
+# The `execute-code` tool runs a model-written Python program, and it must not run
+# as appuser — for two separate reasons: `/proc/<jvm-pid>/environ` is readable by
+# same-uid processes, so the program would see every secret the app was started
+# with, and appuser is the account that runs repository-supplied build scripts and
+# plugins, so whatever appuser can reach, a repository can reach.
+#
+# The switch is sudo, provisioned by docker/install-execute-code-sandbox.sh, which
+# is copied in and run below. Read that script for the detail; the shape is one
+# account per slot, the pool file the JVM allocates them from, and a single rule
+#
+#     appuser ALL=(execute-code-10001,…) NOPASSWD: ALL
+#
+# with no (root) and no (ALL) runas, so the service can become a sandbox slot and
+# nothing else. sudo is the only switch that can be restricted to named targets: a
+# copy of setpriv carrying CAP_SETUID is one --reuid=0 away from root for whoever
+# can exec it, and appuser can; runuser refuses non-root callers and su wants a
+# password.
+#
+# One slot per running execution, so two runs never share a uid. With a single
+# sandbox uid a program can read the next run's source, connect to its bridge
+# socket — answered with that run's bot whitelist — and signal its process. The
+# throwaway workspace is handed over by chgrp to the slot's group, which the
+# service user is a member of (ProcessPythonExecutionService).
+#
+# What is deliberately NOT done here: no capability is set on any binary, and in
+# particular not on java. A binary carrying one runs in secure-execution mode
+# (AT_SECURE), where the loader ignores $ORIGIN in RUNPATH and LD_LIBRARY_PATH, so
+# the launcher stops finding libjli.so and the image does not start. None is
+# needed: the timeout's process-group kill cannot reach a program that has a uid
+# of its own, so the service stops it the way sudo allows — as the slot, by uid
+# (`sudo -u <slot> kill -KILL -- -1`), which needs no capability at all.
+#
+# The pool path and the sudo path are the defaults of
+# agent.code-execution.sandbox-slots / -sudo-binary in application.properties, so
+# the image is sandboxed without any environment variable; docker-compose.yml
+# forwards both for an override. A runtime that cannot switch — no sudo, a pool
+# that is missing or unusable — makes execute-code fail closed instead of quietly
+# running the program as appuser.
+#
+# The two ARGs size the pool; the script stays in the image (/usr/local/src), so a
+# running container can be provisioned the same way a host is.
+# ---------------------------------------------------------------------------
+ARG EXECUTE_CODE_FIRST_SLOT=10001
+ARG EXECUTE_CODE_SLOT_COUNT=16
+COPY docker/install-execute-code-sandbox.sh /usr/local/src/
+RUN set -eux; \
+    chmod 0755 /usr/local/src/install-execute-code-sandbox.sh; \
+    EXECUTE_CODE_FIRST_SLOT="$EXECUTE_CODE_FIRST_SLOT" \
+    EXECUTE_CODE_SLOT_COUNT="$EXECUTE_CODE_SLOT_COUNT" \
+        /usr/local/src/install-execute-code-sandbox.sh appuser
 
 # ---------------------------------------------------------------------------
 # Playwright + Cypress — installed GLOBALLY under /usr/local/lib/node_modules

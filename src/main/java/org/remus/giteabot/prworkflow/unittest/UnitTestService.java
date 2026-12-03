@@ -1,21 +1,29 @@
 package org.remus.giteabot.prworkflow.unittest;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.PrPayloadHydrator;
+import org.remus.giteabot.prworkflow.WorkflowToolSurface;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.prworkflow.unittest.agents.UnitTestAuthorAgent;
 import org.remus.giteabot.prworkflow.unittest.coverage.CoverageResult;
+import org.remus.giteabot.prworkflow.unittest.entity.UnitTestCase;
+import org.remus.giteabot.prworkflow.unittest.entity.UnitTestSuite;
+import org.remus.giteabot.prworkflow.unittest.model.UnitTestFramework;
 import org.remus.giteabot.prworkflow.unittest.runner.UnitTestOutcome;
 import org.remus.giteabot.prworkflow.unittest.runner.UnitTestRunRequest;
 import org.remus.giteabot.prworkflow.unittest.runner.UnitTestRunner;
 import org.remus.giteabot.prworkflow.unittest.tools.UnitTestToolContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -35,16 +43,13 @@ import java.util.Set;
  * post a single Markdown summary comment.</p>
  */
 @Slf4j
-@RequiredArgsConstructor
 public class UnitTestService {
 
     static final int MAX_DIFF_CHARS_FOR_CONTEXT = 60_000;
     static final int MAX_FILE_CONTEXT_CHARS = 80_000;
     static final int MAX_CHANGED_FILES_IN_CONTEXT = 25;
 
-    private static final String GIT_AUTHOR_NAME = "AI Agent";
-    private static final String GIT_AUTHOR_EMAIL = "ai-agent@bot.local";
-
+    private final RepositoryPlatform repositoryPlatform;
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final SystemPrompt systemPrompt;
@@ -54,6 +59,29 @@ public class UnitTestService {
     private final UnitTestAuthorAgent authorAgent;
     private final UnitTestRunner runner;
     private final UnitTestSuiteRepository suiteRepository;
+    /** Builds the run's tool surface (own tools + the bot's selected read-only catalogue tools). */
+    private final WorkflowToolSurfaceFactory surfaceFactory;
+
+    public UnitTestService(RepositoryPlatform repositoryPlatform,
+                           AiClient aiClient,
+                           SystemPrompt systemPrompt,
+                           WorkspaceService workspaceService,
+                           FrameworkDetector frameworkDetector,
+                           UnitTestAuthorAgent authorAgent,
+                           UnitTestRunner runner,
+                           UnitTestSuiteRepository suiteRepository,
+                           WorkflowToolSurfaceFactory surfaceFactory) {
+        this.repositoryPlatform = repositoryPlatform;
+        this.repositoryClient = repositoryPlatform.getClient();
+        this.aiClient = aiClient;
+        this.systemPrompt = systemPrompt;
+        this.workspaceService = workspaceService;
+        this.frameworkDetector = frameworkDetector;
+        this.authorAgent = authorAgent;
+        this.runner = runner;
+        this.suiteRepository = suiteRepository;
+        this.surfaceFactory = surfaceFactory;
+    }
 
     /** Inputs resolved from the workflow params by {@link UnitTestWorkflow}. */
     public record Request(PrWorkflowContext context,
@@ -77,9 +105,7 @@ public class UnitTestService {
         WebhookPayload payload = context.payload();
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
-        long prNumber = resolvePrNumber(payload);
-        String prTitle = payload.getPullRequest() == null ? null : payload.getPullRequest().getTitle();
-        String prBody = payload.getPullRequest() == null ? null : payload.getPullRequest().getBody();
+        long prNumber = PrPayloadHydrator.resolvePrNumberOrZero(payload);
 
         String diff = repositoryClient.getPullRequestDiff(owner, repo, prNumber);
         if (diff == null || diff.isBlank()) {
@@ -88,7 +114,7 @@ public class UnitTestService {
             return Result.skipped("No diff");
         }
 
-        String headBranch = resolveHeadBranch(payload, owner, repo, prNumber);
+        String headBranch = PrPayloadHydrator.resolveHeadBranch(repositoryClient, payload, owner, repo, prNumber);
         if (headBranch == null) {
             // Never fall back to the default branch: this workflow clones the head
             // branch and (in commit-to-pr mode) pushes generated tests to it.
@@ -101,126 +127,24 @@ public class UnitTestService {
                             + "to avoid committing tests to the wrong branch."));
             return Result.skipped("Unresolved PR head branch");
         }
-        String headRef = headSha(payload) != null ? headSha(payload) : headBranch;
 
-        Path workspace = null;
         try {
             context.requireActive("before preparing unit-test workspace");
             WorkspaceResult ws = request.lifecycleMode() == SuiteLifecycleMode.COMMIT_TO_PR
-                    ? workspaceService.prepareWritablePullRequestWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber)
+                    ? workspaceService.preparePullRequestWorkspace(
+                            repositoryPlatform, owner, repo, headBranch, prNumber,
+                            PullRequestWorkspaceMode.PUSH_BACK)
                     : workspaceService.prepareWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber);
+                            repositoryPlatform, owner, repo, headBranch, prNumber);
             if (!ws.success()) {
                 postComment(owner, repo, prNumber,
                         UnitTestSummaryRenderer.renderFailed(prNumber,
                                 "failed to prepare workspace: " + ws.error()));
                 return Result.failed("Workspace preparation failed");
             }
-            workspace = ws.workspacePath();
-
-            UnitTestFramework framework = resolveFramework(request, workspace);
-            if (framework == null) {
-                postComment(owner, repo, prNumber,
-                        UnitTestSummaryRenderer.renderSkipped(prNumber,
-                                "could not detect a supported build/test toolchain "
-                                        + "(maven, gradle, npm, pytest, go, cargo, dotnet, bundle, make, gcc, g++). "
-                                        + "Set the framework explicitly in the workflow configuration."));
-                return Result.skipped("No framework detected");
+            try (Workspace workspace = ws.workspace()) {
+                return generateInWorkspace(workspace, request, owner, repo, prNumber, headBranch, diff);
             }
-
-            postComment(owner, repo, prNumber,
-                    UnitTestSummaryRenderer.renderStarting(prNumber, framework));
-            context.appendStep("unit-test-start",
-                    "Generating unit tests (framework=" + framework.key() + ")");
-
-            // Persist the suite first so the writer tool can attach cases to it.
-            context.requireActive("before persisting unit-test suite");
-            UnitTestSuite suite = new UnitTestSuite();
-            suite.setRunId(context.runId());
-            suite.setPrNumber(prNumber);
-            suite.setFramework(framework);
-            suite.setSourceTreeRef(headSha(payload));
-            suite.setLifecycleMode(request.lifecycleMode());
-            suite.setCreatedAt(Instant.now());
-            suite = suiteRepository.save(suite);
-
-            String kickoff = buildKickoffMessage(owner, repo, headRef, framework, prTitle, prBody, diff);
-            UnitTestToolContext toolContext = new UnitTestToolContext(suite, workspace, framework);
-
-            context.requireActive("before running unit-test author agent");
-            UnitTestAuthorAgent.Result authored = authorAgent.write(
-                    aiClient, toolContext, kickoff, systemPrompt, request.maxTestCases());
-
-            if (!authored.wroteAnything()) {
-                postComment(owner, repo, prNumber,
-                        UnitTestSummaryRenderer.renderFailed(prNumber,
-                                "the author agent did not produce any runnable test files."));
-                context.appendStep("unit-test-author", "No files written");
-                return Result.failed("No tests generated");
-            }
-            context.appendStep("unit-test-author", "Wrote " + authored.filesWritten() + " test file(s)");
-
-            // Commit the freshly written tests onto the PR branch *before* running
-            // them: at this point the working tree only contains the new test
-            // files, so the commit stays clean (no build artefacts).
-            boolean committed = false;
-            boolean commitFailed = false;
-            if (request.lifecycleMode() == SuiteLifecycleMode.COMMIT_TO_PR) {
-                if (!workspaceService.hasUncommittedChanges(workspace)) {
-                    context.appendStep("unit-test-commit", "Commit failed — no workspace changes found");
-                    commitFailed = true;
-                } else {
-                    context.requireActive("before committing generated unit tests");
-                    // Pre-commit guard (defence-in-depth behind the write-time guard):
-                    // re-verify every changed file is an allowed test location for the
-                    // framework. If anything outside a test location was touched we
-                    // must not push it — the workflow's "production code is never
-                    // touched" guarantee takes precedence over committing the tests.
-                    java.util.List<String> offending = workspaceService.listChangedFiles(workspace).stream()
-                            .filter(p -> !UnitTestPathGuard.isAllowedTestPath(framework, p))
-                            .toList();
-                    if (!offending.isEmpty()) {
-                        log.warn("Aborting unit-test commit for PR #{}: changed files outside allowed "
-                                + "test locations for {}: {}", prNumber, framework.key(), offending);
-                        context.appendStep("unit-test-commit",
-                                "Commit aborted — non-test files changed: " + offending);
-                        commitFailed = true;
-                    } else {
-                        committed = workspaceService.commitAndPush(workspace, headBranch,
-                                "test: add AI-generated unit tests for PR #" + prNumber,
-                                GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, false);
-                        context.appendStep("unit-test-commit",
-                                committed ? "Committed generated tests to " + headBranch
-                                        : "Commit skipped / failed");
-                        commitFailed = !committed;
-                    }
-                }
-            }
-
-            // Run the project's own test runner for the report (after committing,
-            // so build artefacts never pollute the commit).
-            UnitTestOutcome outcome = runTests(suite, workspace, framework, request.maxRetries());
-            context.appendStep("unit-test-run", outcome.status() + " — " + outcome.summary());
-
-            UnitTestSuite withCases = suiteRepository.findByIdWithCases(suite.getId()).orElse(suite);
-            String comment = UnitTestSummaryRenderer.render(withCases, outcome, CoverageResult.unknown());
-            postReviewComment(owner, repo, prNumber, comment);
-
-            if (commitFailed) {
-                return Result.failed("Generated tests could not be committed to the PR branch");
-            }
-
-            return switch (outcome.status()) {
-                case PASSED -> Result.success(
-                        authored.filesWritten() + " test(s) generated and passing"
-                                + (committed ? ", committed to PR" : ""));
-                case FAILED -> Result.success(
-                        authored.filesWritten() + " test(s) generated; " + outcome.failed()
-                                + " failing — review required");
-                case SKIPPED -> Result.skipped(outcome.summary());
-                case ERROR -> Result.failed(outcome.summary());
-            };
         } catch (org.remus.giteabot.prworkflow.WorkflowCancelledException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -230,14 +154,124 @@ public class UnitTestService {
                     UnitTestSummaryRenderer.renderFailed(prNumber,
                             "unexpected error: " + e.getMessage()));
             return Result.failed(e.getMessage());
-        } finally {
-            if (workspace != null) {
-                workspaceService.cleanupWorkspace(workspace);
-            }
         }
     }
 
-    private UnitTestOutcome runTests(UnitTestSuite suite, Path workspace,
+    /** Authors the tests in the prepared workspace, commits them if requested, and runs them. */
+    private Result generateInWorkspace(Workspace workspace, Request request, String owner, String repo,
+                                       long prNumber, String headBranch, String diff) {
+        PrWorkflowContext context = request.context();
+        WebhookPayload payload = context.payload();
+        String prTitle = payload.getPullRequest() == null ? null : payload.getPullRequest().getTitle();
+        String prBody = payload.getPullRequest() == null ? null : payload.getPullRequest().getBody();
+        String headRef = headSha(payload) != null ? headSha(payload) : headBranch;
+
+        UnitTestFramework framework = resolveFramework(request, workspace.path());
+        if (framework == null) {
+            postComment(owner, repo, prNumber,
+                    UnitTestSummaryRenderer.renderSkipped(prNumber,
+                            "could not detect a supported build/test toolchain "
+                                    + "(maven, gradle, npm, pytest, go, cargo, dotnet, bundle, make, gcc, g++). "
+                                    + "Set the framework explicitly in the workflow configuration."));
+            return Result.skipped("No framework detected");
+        }
+
+        postComment(owner, repo, prNumber,
+                UnitTestSummaryRenderer.renderStarting(prNumber, framework));
+        context.appendStep("unit-test-start",
+                "Generating unit tests (framework=" + framework.key() + ")");
+
+        // Persist the suite first so the writer tool can attach cases to it.
+        context.requireActive("before persisting unit-test suite");
+        UnitTestSuite suite = new UnitTestSuite();
+        suite.setRunId(context.runId());
+        suite.setPrNumber(prNumber);
+        suite.setFramework(framework);
+        suite.setSourceTreeRef(headSha(payload));
+        suite.setLifecycleMode(request.lifecycleMode());
+        suite.setCreatedAt(Instant.now());
+        suite = suiteRepository.save(suite);
+
+        String kickoff = buildKickoffMessage(owner, repo, headRef, framework, prTitle, prBody, diff);
+        UnitTestToolContext toolContext = new UnitTestToolContext(suite, workspace.path(), framework);
+        WorkflowToolSurface surface = surfaceFactory.create(context.bot(), repositoryClient,
+                UnitTestAuthorAgent.WORKFLOW_TOOLS, owner, repo, prNumber, workspace);
+
+        context.requireActive("before running unit-test author agent");
+        UnitTestAuthorAgent.Result authored = authorAgent.write(
+                aiClient, surface, toolContext, kickoff, systemPrompt, request.maxTestCases());
+
+        if (!authored.wroteAnything()) {
+            postComment(owner, repo, prNumber,
+                    UnitTestSummaryRenderer.renderFailed(prNumber,
+                            "the author agent did not produce any runnable test files."));
+            context.appendStep("unit-test-author", "No files written");
+            return Result.failed("No tests generated");
+        }
+        context.appendStep("unit-test-author", "Wrote " + authored.filesWritten() + " test file(s)");
+
+        // Commit the freshly written tests onto the PR branch *before* running
+        // them: at this point the working tree only contains the new test
+        // files, so the commit stays clean (no build artefacts).
+        boolean committed = false;
+        boolean commitFailed = false;
+        if (request.lifecycleMode() == SuiteLifecycleMode.COMMIT_TO_PR) {
+            if (!workspace.hasUncommittedChanges()) {
+                context.appendStep("unit-test-commit", "Commit failed — no workspace changes found");
+                commitFailed = true;
+            } else {
+                context.requireActive("before committing generated unit tests");
+                // Pre-commit guard (defence-in-depth behind the write-time guard):
+                // re-verify every changed file is an allowed test location for the
+                // framework. If anything outside a test location was touched we
+                // must not push it — the workflow's "production code is never
+                // touched" guarantee takes precedence over committing the tests.
+                java.util.List<String> offending = workspace.listChangedFiles().stream()
+                        .filter(p -> !UnitTestPathGuard.isAllowedTestPath(framework, p))
+                        .toList();
+                if (!offending.isEmpty()) {
+                    log.warn("Aborting unit-test commit for PR #{}: changed files outside allowed "
+                            + "test locations for {}: {}", prNumber, framework.key(), offending);
+                    context.appendStep("unit-test-commit",
+                            "Commit aborted — non-test files changed: " + offending);
+                    commitFailed = true;
+                } else {
+                    committed = workspace.commitAndPush(headBranch,
+                            "test: add AI-generated unit tests for PR #" + prNumber, false);
+                    context.appendStep("unit-test-commit",
+                            committed ? "Committed generated tests to " + headBranch
+                                    : "Commit skipped / failed");
+                    commitFailed = !committed;
+                }
+            }
+        }
+
+        // Run the project's own test runner for the report (after committing,
+        // so build artefacts never pollute the commit).
+        UnitTestOutcome outcome = runTests(suite, workspace, framework, request.maxRetries());
+        context.appendStep("unit-test-run", outcome.status() + " — " + outcome.summary());
+
+        UnitTestSuite withCases = suiteRepository.findByIdWithCases(suite.getId()).orElse(suite);
+        String comment = UnitTestSummaryRenderer.render(withCases, outcome, CoverageResult.unknown());
+        postReviewComment(owner, repo, prNumber, comment);
+
+        if (commitFailed) {
+            return Result.failed("Generated tests could not be committed to the PR branch");
+        }
+
+        return switch (outcome.status()) {
+            case PASSED -> Result.success(
+                    authored.filesWritten() + " test(s) generated and passing"
+                            + (committed ? ", committed to PR" : ""));
+            case FAILED -> Result.success(
+                    authored.filesWritten() + " test(s) generated; " + outcome.failed()
+                            + " failing — review required");
+            case SKIPPED -> Result.skipped(outcome.summary());
+            case ERROR -> Result.failed(outcome.summary());
+        };
+    }
+
+    private UnitTestOutcome runTests(UnitTestSuite suite, Workspace workspace,
                                      UnitTestFramework framework, int maxRetries) {
         try {
             return runner.run(new UnitTestRunRequest(suite, workspace, framework, maxRetries, null));
@@ -329,58 +363,11 @@ public class UnitTestService {
         return files;
     }
 
-    /**
-     * Resolves the PR head branch to clone/commit against. Prefers the webhook
-     * payload; when the head ref is missing (notably {@code issue_comment}-style
-     * events with no {@code pull_request.head} block) it authoritatively
-     * re-fetches it from the provider API. Returns {@code null} when it cannot be
-     * determined — callers MUST skip rather than substitute the repository default
-     * branch, because this workflow commits and pushes to the resolved branch.
-     */
-    private String resolveHeadBranch(WebhookPayload payload, String owner, String repo, long prNumber) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getHead() != null
-                && payload.getPullRequest().getHead().getRef() != null
-                && !payload.getPullRequest().getHead().getRef().isBlank()) {
-            return org.remus.giteabot.agent.shared.BranchRefs.normalize(
-                    payload.getPullRequest().getHead().getRef());
-        }
-        return fetchHeadBranchFromApi(owner, repo, prNumber);
-    }
-
-    @SuppressWarnings("unchecked")
-    private String fetchHeadBranchFromApi(String owner, String repo, long prNumber) {
-        if (prNumber <= 0) {
-            return null;
-        }
-        try {
-            java.util.Map<String, Object> pr = repositoryClient.getPullRequestDetails(owner, repo, prNumber);
-            if (pr != null && pr.get("head") instanceof java.util.Map<?, ?> head
-                    && ((java.util.Map<String, Object>) head).get("ref") instanceof String ref
-                    && !ref.isBlank()) {
-                return org.remus.giteabot.agent.shared.BranchRefs.normalize(ref);
-            }
-        } catch (RuntimeException e) {
-            log.debug("unit-test: getPullRequestDetails failed for {}/{}#{}: {}",
-                    owner, repo, prNumber, e.getMessage());
-        }
-        return null;
-    }
-
     private String headSha(WebhookPayload payload) {
         if (payload.getPullRequest() == null || payload.getPullRequest().getHead() == null) {
             return null;
         }
         return payload.getPullRequest().getHead().getSha();
-    }
-
-    private long resolvePrNumber(WebhookPayload payload) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getNumber() != null) {
-            return payload.getPullRequest().getNumber();
-        }
-        if (payload.getIssue() != null && payload.getIssue().getNumber() != null) {
-            return payload.getIssue().getNumber();
-        }
-        return payload.getNumber() == null ? 0L : payload.getNumber();
     }
 
     private void postComment(String owner, String repo, long prNumber, String body) {

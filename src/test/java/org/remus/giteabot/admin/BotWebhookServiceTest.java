@@ -1,50 +1,64 @@
 package org.remus.giteabot.admin;
 
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.agent.session.AgentSession;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
 import org.remus.giteabot.agent.session.AgentSessionService;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.session.entity.AgentSession;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiAuditContext;
+import org.remus.giteabot.aiusage.AiUsageService;
 import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.config.PromptService;
 import org.remus.giteabot.config.ReviewChunkingProperties;
 import org.remus.giteabot.config.ReviewConfigProperties;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.event.model.WebhookEventKind;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
+import org.remus.giteabot.prworkflow.agentreview.AgentReviewWorkflow;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
+import org.remus.giteabot.prworkflow.review.ReviewWorkflow;
 import org.remus.giteabot.repository.Reactions;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.PullRequestCommentKind;
 import org.remus.giteabot.session.SessionService;
-import org.remus.giteabot.systemsettings.McpConfiguration;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.systemsettings.entity.McpConfiguration;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.scheduling.annotation.Async;
 
+import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
-
-import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.agentreview.AgentReviewWorkflow;
-import org.remus.giteabot.prworkflow.review.ReviewWorkflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -53,10 +67,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -65,7 +80,7 @@ import static org.mockito.Mockito.when;
 class BotWebhookServiceTest {
 
     @Mock private AiClientFactory aiClientFactory;
-    @Mock private GiteaClientFactory giteaClientFactory;
+    @Mock private RepositoryPlatformFactory repositoryPlatformFactory;
     @Mock private PromptService promptService;
     @Mock private SessionService sessionService;
     @Mock private AgentConfigProperties agentConfig;
@@ -77,6 +92,7 @@ class BotWebhookServiceTest {
     @Mock private McpToolSelectionService mcpToolSelectionService;
     @Mock private org.remus.giteabot.systemsettings.BotToolSelectionService botToolSelectionService;
     @Mock private RepositoryApiClient repositoryApiClient;
+    private RepositoryPlatform repositoryPlatform;
     @Mock private AiClient aiClient;
     @Mock private org.remus.giteabot.prworkflow.PrWorkflowOrchestrator prWorkflowOrchestrator;
     @Mock private org.remus.giteabot.prworkflow.review.CodeReviewServiceFactory codeReviewServiceFactory;
@@ -87,16 +103,18 @@ class BotWebhookServiceTest {
     @Mock private org.remus.giteabot.prworkflow.readmesync.ReadmeSyncSlashCommandHandler readmeSyncSlashCommandHandler;
     @Mock private org.remus.giteabot.prworkflow.i18n.I18nCoverageSlashCommandHandler i18nCoverageSlashCommandHandler;
     @Mock private org.remus.giteabot.prworkflow.config.WorkflowSelectionService workflowSelectionService;
+    @Mock private org.remus.giteabot.learning.feedback.FeedbackCommandHandler feedbackCommandHandler;
+    @Mock private org.remus.giteabot.learning.knowledge.LearningCommandHandler learningCommandHandler;
     @Mock private ReviewChunkingProperties chunkingProperties;
     @Mock private org.remus.giteabot.eventhook.EventHookPublisher eventHookPublisher;
     @Mock private org.remus.giteabot.notification.WorkflowRetryNotices retryNotices;
-    @Mock private org.remus.giteabot.notification.IssueCommentAcknowledgement commentAcknowledgement;
-    @Mock private org.remus.giteabot.review.state.ReviewStateService reviewStateService;
+    @Mock private org.remus.giteabot.notification.CommentAcknowledgement commentAcknowledgement;
+    @Mock private org.remus.giteabot.reviewquality.PrOutcomeService prOutcomeService;
 
     private BotWebhookService botWebhookService;
-    private org.remus.giteabot.prworkflow.config.WorkflowConfiguration codingIssueConfiguration;
-    private org.remus.giteabot.prworkflow.config.WorkflowConfiguration writerIssueConfiguration;
-    private org.remus.giteabot.prworkflow.config.WorkflowConfiguration emptyPrConfiguration;
+    private org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration codingIssueConfiguration;
+    private org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration writerIssueConfiguration;
+    private org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration emptyPrConfiguration;
 
     @BeforeEach
     void setUp() {
@@ -111,9 +129,9 @@ class BotWebhookServiceTest {
         // configuration. Workflows and factory are real; the collaborators
         // underneath stay mocked.
         AgentServiceFactory agentServiceFactory = new AgentServiceFactory(aiClientFactory,
-                giteaClientFactory, promptService, agentConfig, agentSessionService,
+                repositoryPlatformFactory, promptService, agentConfig, agentSessionService,
                 toolExecutionService, toolCatalog, workspaceService,
-                mcpOrchestrationService, mcpToolSelectionService, botToolSelectionService);
+                mcpOrchestrationService, mcpToolSelectionService, botToolSelectionService, null, botService);
         org.remus.giteabot.issueworkflow.IssueWorkflowRegistry issueWorkflowRegistry =
                 new org.remus.giteabot.issueworkflow.IssueWorkflowRegistry(java.util.List.of(
                         new org.remus.giteabot.issueworkflow.coding.CodingIssueWorkflow(agentServiceFactory),
@@ -121,14 +139,15 @@ class BotWebhookServiceTest {
         org.remus.giteabot.issueworkflow.IssueWorkflowOrchestrator issueWorkflowOrchestrator =
                 new org.remus.giteabot.issueworkflow.IssueWorkflowOrchestrator(
                         issueWorkflowRegistry, workflowSelectionService, botService, eventHookPublisher,
-                        retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter());
-        botWebhookService = new BotWebhookService(giteaClientFactory,
+                        retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter(mock(AiUsageService.class)));
+        botWebhookService = new BotWebhookService(repositoryPlatformFactory,
                 agentSessionService, botService,
                 prWorkflowOrchestrator, e2eTestPrCloseHandler,
                 e2eTestSlashCommandHandler, unitTestSlashCommandHandler,
                 agentReviewSlashCommandHandler, readmeSyncSlashCommandHandler,
-                i18nCoverageSlashCommandHandler, workflowSelectionService,
-                issueWorkflowOrchestrator, reviewStateService);
+                i18nCoverageSlashCommandHandler,
+                feedbackCommandHandler, learningCommandHandler, workflowSelectionService,
+                issueWorkflowOrchestrator, prOutcomeService);
         codingIssueConfiguration = namedConfiguration(101L, "coding-issue-cfg");
         writerIssueConfiguration = namedConfiguration(102L, "writer-issue-cfg");
         emptyPrConfiguration = namedConfiguration(103L, "empty-pr-cfg");
@@ -150,7 +169,7 @@ class BotWebhookServiceTest {
         lenient().when(chunkingProperties.getMaxDiffChunks()).thenReturn(8);
         lenient().when(chunkingProperties.getRetryTruncatedChunkChars()).thenReturn(60_000);
         var reviewWorkflow = new org.remus.giteabot.prworkflow.review.ReviewWorkflow(
-                codeReviewServiceFactory, giteaClientFactory, workflowSelectionService,
+                codeReviewServiceFactory, repositoryPlatformFactory, workflowSelectionService,
                 chunkingProperties);
         lenient().when(prWorkflowOrchestrator.run(
                         any(Bot.class), any(WebhookPayload.class), eq("review"), anyMap()))
@@ -159,22 +178,22 @@ class BotWebhookServiceTest {
                     WebhookPayload p = invocation.getArgument(1);
                     @SuppressWarnings("unchecked")
                     java.util.Map<String, String> h = invocation.getArgument(3, java.util.Map.class);
-                    var ctx = new org.remus.giteabot.prworkflow.PrWorkflowContext(
+                    var ctx = new org.remus.giteabot.prworkflow.model.PrWorkflowContext(
                             b, p, 1L, (name, log) -> { /* no-op */ }, () -> false, h);
                     return reviewWorkflow.run(ctx);
                 });
         // M1: the CodeReviewService construction was extracted into
         // CodeReviewServiceFactory. Reproduce the legacy behaviour (real
         // CodeReviewService built from mocked AI/Git/session deps) here so
-        // the existing handlePrComment / handleBotCommand routing tests
+        // the existing handlePrComment routing tests
         // keep observing the same downstream side-effects on `sessionService`.
         lenient().when(codeReviewServiceFactory.create(any(Bot.class),
                         any(RepositoryApiClient.class), eq(120000), eq(8), eq(60000), any()))
                 .thenAnswer(invocation -> {
                     Bot b = invocation.getArgument(0);
-                    return new org.remus.giteabot.review.CodeReviewService(
+                    return new org.remus.giteabot.prworkflow.review.CodeReviewService(
                             repositoryApiClient, aiClient, sessionService,
-                            b.getUsername(), new ReviewConfigProperties(),
+                            repositoryPlatform::getUser, new ReviewConfigProperties(),
                             "system-prompt:" + b.getSystemPrompt().getId(),
                             b.getSystemPrompt().getReviewSystemPrompt(),
                             120000, 8, 60000, "");
@@ -185,95 +204,50 @@ class BotWebhookServiceTest {
         budget.setMaxTokensPerCall(4096);
         lenient().when(agentConfig.getBudget()).thenReturn(budget);
         lenient().when(agentConfig.getCritic()).thenReturn(new AgentConfigProperties.CriticConfig());
-        lenient().when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        lenient().when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        repositoryPlatform = org.mockito.Mockito.spy(TestPlatforms.of(repositoryApiClient));
+        // The test bots are Gitea bots: issues and pull requests share one number sequence.
+        lenient().doReturn(true).when(repositoryPlatform).sharesIssueAndPullRequestNumbers();
+        lenient().when(repositoryPlatformFactory.getPlatform(any())).thenReturn(repositoryPlatform);
     }
 
-    // ---- isBotUser tests ----
-
+    /**
+     * Pins which {@link BotWebhookService} methods run off the webhook thread.
+     * <p>
+     * The webhook dispatcher and the internal dispatchers call these methods on the injected Spring proxy,
+     * so the annotation position is behaviour, not decoration: an entry point without {@code @Async} blocks
+     * the provider's HTTP response, which then times out and is redelivered. The dispatcher tests mock this
+     * service, so they cannot see that mistake; this assertion reads the class itself.
+     * <p>
+     * The opposite drift — {@code @Async} landing on a method whose result the caller needs, such as
+     * {@code tryHandleLearningCommand} — is caught for every class by
+     * {@code ArchitectureTest#async_methods_return_void_or_a_future}.
+     */
     @Test
-    void isBotUser_senderMatchesBotUsername_returnsTrue() {
-        Bot bot = createBot("test-bot", "ai_bot");
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Owner sender = new WebhookPayload.Owner();
-        sender.setLogin("ai_bot");
-        payload.setSender(sender);
+    void theWebhookEntryPointsAreAllAsync() {
+        List<Method> entryPoints = List.of(
+                declaredMethod("reviewPullRequest", Bot.class, WebhookPayload.class, WebhookEventKind.class),
+                declaredMethod("handlePrComment", Bot.class, WebhookPayload.class),
+                declaredMethod("handleInlineComment", Bot.class, WebhookPayload.class),
+                declaredMethod("handleReviewSubmitted", Bot.class, WebhookPayload.class),
+                declaredMethod("handleIssueAssigned", Bot.class, WebhookPayload.class),
+                declaredMethod("handleIssueCreated", Bot.class, WebhookPayload.class),
+                declaredMethod("handleIssueComment", Bot.class, WebhookPayload.class));
 
-        assertTrue(botWebhookService.isBotUser(bot, payload));
+        assertThat(entryPoints.stream()
+                .filter(candidate -> !candidate.isAnnotationPresent(Async.class))
+                .map(Method::getName)
+                .toList())
+                .as("entry points that would block the webhook request thread")
+                .isEmpty();
     }
 
-    @Test
-    void isBotUser_senderDoesNotMatch_returnsFalse() {
-        Bot bot = createBot("test-bot", "ai_bot");
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Owner sender = new WebhookPayload.Owner();
-        sender.setLogin("human_user");
-        payload.setSender(sender);
-
-        assertFalse(botWebhookService.isBotUser(bot, payload));
-    }
-
-    @Test
-    void isBotUser_nullUsername_returnsFalse() {
-        Bot bot = createBot("test-bot", null);
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Owner sender = new WebhookPayload.Owner();
-        sender.setLogin("human_user");
-        payload.setSender(sender);
-
-        assertFalse(botWebhookService.isBotUser(bot, payload));
-    }
-
-    @Test
-    void isBotUser_commentUserMatchesBotUsername_returnsTrue() {
-        Bot bot = createBot("test-bot", "ai_bot");
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        WebhookPayload.Owner user = new WebhookPayload.Owner();
-        user.setLogin("ai_bot");
-        comment.setUser(user);
-        payload.setComment(comment);
-
-        assertTrue(botWebhookService.isBotUser(bot, payload));
-    }
-
-    // ---- getBotAlias tests ----
-
-    @Test
-    void getBotAlias_returnsMentionFormat() {
-        Bot bot = createBot("test-bot", "ai_bot");
-        assertEquals("@ai_bot", botWebhookService.getBotAlias(bot));
-    }
-
-    @Test
-    void getBotAlias_nullUsername_returnsEmpty() {
-        Bot bot = createBot("test-bot", null);
-        assertEquals("", botWebhookService.getBotAlias(bot));
-    }
-
-    @Test
-    void isPullRequestAuthor_commentUserMatchesPrAuthor_returnsTrue() {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.PullRequest pr = new WebhookPayload.PullRequest();
-        pr.setUser(owner("tom"));
-        payload.setPullRequest(pr);
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setUser(owner("tom"));
-        payload.setComment(comment);
-
-        assertTrue(botWebhookService.isPullRequestAuthor(payload));
-    }
-
-    @Test
-    void isPullRequestAuthor_commentUserDiffersFromPrAuthor_returnsFalse() {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.PullRequest pr = new WebhookPayload.PullRequest();
-        pr.setUser(owner("tom"));
-        payload.setPullRequest(pr);
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setUser(owner("sara"));
-        payload.setComment(comment);
-
-        assertFalse(botWebhookService.isPullRequestAuthor(payload));
+    private static Method declaredMethod(String name, Class<?>... parameters) {
+        return Arrays.stream(BotWebhookService.class.getDeclaredMethods())
+                .filter(candidate -> candidate.getName().equals(name))
+                .filter(candidate -> Arrays.equals(candidate.getParameterTypes(), parameters))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("BotWebhookService." + name + " not found"));
     }
 
     @Test
@@ -291,20 +265,136 @@ class BotWebhookServiceTest {
     }
 
     @Test
-    void isReviewAgainRequest_matchesReviewSlashCommandOnly() {
-        assertTrue(botWebhookService.isReviewAgainRequest(commentWith("@ai_bot /review"), "@ai_bot"));
-        assertTrue(botWebhookService.isReviewAgainRequest(commentWith("@ai_bot /REVIEW please"), "@ai_bot"));
-        assertFalse(botWebhookService.isReviewAgainRequest(commentWith("@ai_bot /review-docs"), "@ai_bot"));
-        assertFalse(botWebhookService.isReviewAgainRequest(commentWith("@ai_bot what does this review cover?"),
-                "@ai_bot"));
-        assertFalse(botWebhookService.isReviewAgainRequest(commentWith("/review"), "@ai_bot"));
+    void isReviewAgainRequest_ignoresReviewKeywordInBotAlias() {
+        WebhookPayload payload = new WebhookPayload();
+        WebhookPayload.Comment comment = new WebhookPayload.Comment();
+        comment.setBody("@AI_Review_Bot can you repeat that explanation?");
+        payload.setComment(comment);
+
+        assertFalse(botWebhookService.isReviewAgainRequest(payload, "@AI_Review_Bot"));
     }
 
-    private static WebhookPayload commentWith(String body) {
+    @Test
+    void isReviewAgainRequest_usernameAliasNeedsReviewKeywordOutsideAlias() {
+        // GitLab aliases are "@" + bot username; "review" inside the username no longer counts
+        WebhookPayload payload = new WebhookPayload();
+        WebhookPayload.Comment comment = new WebhookPayload.Comment();
+        comment.setBody("@reviewbot again");
+        payload.setComment(comment);
+
+        assertFalse(botWebhookService.isReviewAgainRequest(payload, "@reviewbot"));
+
+        comment.setBody("@reviewbot please review this again");
+        assertTrue(botWebhookService.isReviewAgainRequest(payload, "@reviewbot"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "@ai_bot please review again",
+            "@ai_bot - Review the Pull-Request again",
+            "@ai_bot review the MR again",
+            "@ai_bot please review the diff again",
+            "@ai_bot can you re-review?",
+            "@ai_bot rereview please",
+            "@ai_bot re review please",
+            "@ai_bot review the pull request again",
+            "@ai_bot review the merge request again",
+            "@ai_bot repeat the code-review",
+            "@ai_bot repeat the code review",
+            "@ai_bot repeat your review"})
+    void isReviewAgainRequest_acceptsExplicitRequests(String body) {
         WebhookPayload payload = new WebhookPayload();
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
         comment.setBody(body);
         payload.setComment(comment);
+
+        assertTrue(botWebhookService.isReviewAgainRequest(payload, "@ai_bot"), body);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "@ai_bot can you explain that review comment again?",
+            "@ai_bot the review flagged this again, why?",
+            "@ai_bot please review the failing test again and fix it",
+            "@ai_bot review this file",
+            "@ai_bot repeat that explanation of the review",
+            "@ai_bot what did the review say again?",
+            "@ai_bot preview again",
+            "@ai_bot reviewed again, still failing"})
+    void isReviewAgainRequest_rejectsQuestionsThatOnlyMentionReviewAndAgain(String body) {
+        WebhookPayload payload = new WebhookPayload();
+        WebhookPayload.Comment comment = new WebhookPayload.Comment();
+        comment.setBody(body);
+        payload.setComment(comment);
+
+        assertFalse(botWebhookService.isReviewAgainRequest(payload, "@ai_bot"), body);
+    }
+
+    @Test
+    void hasAgentSession_onGitLab_doesNotTakeTheMergeRequestNumberForAnIssueNumber() {
+        // An agent session for issue #12 and an unrelated, human-created merge request !12:
+        // GitLab numbers issues and merge requests separately.
+        Bot bot = createBot("bot", "ai_bot");
+        doReturn(false).when(repositoryPlatform).sharesIssueAndPullRequestNumbers();
+        WebhookPayload payload = prCommentPayloadForSessionLookup();
+        when(agentSessionService.getSessionByPr("Test", "my-repo", 12L)).thenReturn(Optional.empty());
+
+        assertFalse(botWebhookService.hasAgentSession(bot, payload));
+        verify(agentSessionService, never()).getSessionByIssue(any(), any(), any());
+    }
+
+    @Test
+    void hasAgentSession_onGitea_alsoMatchesBySharedIssueNumber() {
+        Bot bot = createBot("bot", "ai_bot");
+        WebhookPayload payload = prCommentPayloadForSessionLookup();
+        when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.of(new AgentSession()));
+
+        assertTrue(botWebhookService.hasAgentSession(bot, payload));
+    }
+
+    @Test
+    void payloadFromSession_onGitLab_swapsTheIssueAndKeepsEveryOtherField() throws Exception {
+        Bot bot = createBot("bot", "ai_bot");
+        doReturn(false).when(repositoryPlatform).sharesIssueAndPullRequestNumbers();
+        WebhookPayload payload = prCommentPayloadForSessionLookup();
+        payload.setNumber(12L);
+        payload.setComment(new WebhookPayload.Comment());
+        payload.setReview(new WebhookPayload.Review());
+        payload.setSender(owner("tom"));
+        payload.setRequestedReviewer(owner("ai_bot"));
+        payload.getIssue().setUser(owner("tom"));
+        payload.getIssue().setPullRequest(new WebhookPayload.IssuePullRequest());
+        AgentSession session = new AgentSession("Test", "my-repo", 5L, "session issue");
+
+        WebhookPayload rewritten = botWebhookService.payloadFromSession(bot, payload, session);
+
+        assertEquals(5L, rewritten.getIssue().getNumber());
+        assertEquals("session issue", rewritten.getIssue().getTitle());
+        assertSame(payload.getIssue().getUser(), rewritten.getIssue().getUser());
+        assertSame(payload.getIssue().getPullRequest(), rewritten.getIssue().getPullRequest());
+        for (java.lang.reflect.Field field : WebhookPayload.class.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getName().equals("issue")) {
+                continue;
+            }
+            field.setAccessible(true);
+            // A new WebhookPayload field must be set above, so this test proves it survives the rewrite
+            assertNotNull(field.get(payload), "fixture leaves WebhookPayload." + field.getName() + " unset");
+            assertSame(field.get(payload), field.get(rewritten), "WebhookPayload." + field.getName() + " was dropped");
+        }
+    }
+
+    private WebhookPayload prCommentPayloadForSessionLookup() {
+        WebhookPayload payload = new WebhookPayload();
+        WebhookPayload.Repository repository = new WebhookPayload.Repository();
+        repository.setName("my-repo");
+        repository.setOwner(owner("Test"));
+        payload.setRepository(repository);
+        WebhookPayload.PullRequest pr = new WebhookPayload.PullRequest();
+        pr.setNumber(12L);
+        payload.setPullRequest(pr);
+        WebhookPayload.Issue issue = new WebhookPayload.Issue();
+        issue.setNumber(12L);
+        payload.setIssue(issue);
         return payload;
     }
 
@@ -315,10 +405,10 @@ class BotWebhookServiceTest {
         Bot bot = createBot("writer", "writer_bot");
         makeWriterBot(bot);
 
-        botWebhookService.reviewPullRequest(bot, new WebhookPayload());
+        botWebhookService.reviewPullRequest(bot, new WebhookPayload(), WebhookEventKind.PR_OPENED);
 
         verify(aiClientFactory, never()).getClient(any());
-        verify(giteaClientFactory, never()).getApiClient(any());
+        verify(repositoryPlatformFactory, never()).getApiClient(any());
     }
 
     @Test
@@ -329,7 +419,7 @@ class BotWebhookServiceTest {
         botWebhookService.handlePrClosed(bot, new WebhookPayload());
 
         verify(aiClientFactory, never()).getClient(any());
-        verify(giteaClientFactory, never()).getApiClient(any());
+        verify(repositoryPlatformFactory, never()).getApiClient(any());
     }
 
     @Test
@@ -360,9 +450,8 @@ class BotWebhookServiceTest {
     void reviewPullRequest_opened_addsEyesReactionToPullRequest() {
         Bot bot = createBot("review", "review_bot");
         WebhookPayload payload = openedPrPayload();
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
         verify(repositoryApiClient).addPullRequestReaction(
                 "Test", "my-repo", 42L, Reactions.EYES);
@@ -374,9 +463,8 @@ class BotWebhookServiceTest {
         Bot bot = createBot("review", "review_bot");
         bot.setWorkflowConfiguration(emptyPrConfiguration);
         WebhookPayload payload = openedPrPayload();
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
         verify(repositoryApiClient, never()).addPullRequestReaction(any(), any(), any(), any());
         verify(prWorkflowOrchestrator).runAll(bot, payload);
@@ -386,9 +474,8 @@ class BotWebhookServiceTest {
     void reviewPullRequest_openedWithEnabledWorkflowsReacts() {
         Bot bot = createBotWithWorkflows("review", "review_bot", java.util.List.of("review"));
         WebhookPayload payload = openedPrPayload();
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
         verify(repositoryApiClient).addPullRequestReaction(
                 "Test", "my-repo", 42L, Reactions.EYES);
@@ -399,10 +486,8 @@ class BotWebhookServiceTest {
     void reviewPullRequest_reviewRequested_addsEyesReactionToPullRequest() {
         Bot bot = createBotWithWorkflows("review", "review_bot", java.util.List.of("review"));
         WebhookPayload payload = openedPrPayload();
-        payload.setAction("review_requested");
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_REVIEWER_ADDED);
 
         verify(repositoryApiClient).addPullRequestReaction(
                 "Test", "my-repo", 42L, Reactions.EYES);
@@ -414,9 +499,8 @@ class BotWebhookServiceTest {
         Bot bot = createBot("review", "review_bot");
         WebhookPayload payload = openedPrPayload();
         payload.getRepository().setOwner(null);
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
         verify(repositoryApiClient, never()).addPullRequestReaction(any(), any(), any(), any());
         verify(prWorkflowOrchestrator).runAll(bot, payload);
@@ -428,9 +512,9 @@ class BotWebhookServiceTest {
         WebhookPayload payload = openedPrPayload();
         when(botService.getAllowedUsernames(bot)).thenReturn(Set.of("allowed_user"));
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
-        verify(giteaClientFactory, never()).getApiClient(any());
+        verify(repositoryPlatformFactory, never()).getApiClient(any());
         verify(prWorkflowOrchestrator, never()).runAll(bot, payload);
     }
 
@@ -438,10 +522,8 @@ class BotWebhookServiceTest {
     void reviewPullRequest_reopened_doesNotAddReactionToPullRequest() {
         Bot bot = createBot("review", "review_bot");
         WebhookPayload payload = openedPrPayload();
-        payload.setAction("reopened");
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_REOPENED);
 
         verify(repositoryApiClient, never()).addPullRequestReaction(any(), any(), any(), any());
         verify(prWorkflowOrchestrator).runAll(bot, payload);
@@ -451,11 +533,10 @@ class BotWebhookServiceTest {
     void reviewPullRequest_openedReactionFailureDoesNotBlockWorkflow() {
         Bot bot = createBot("review", "review_bot");
         WebhookPayload payload = openedPrPayload();
-        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of());
         doThrow(new RuntimeException("reaction api down"))
                 .when(repositoryApiClient).addPullRequestReaction(any(), any(), any(), any());
 
-        botWebhookService.reviewPullRequest(bot, payload);
+        botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_OPENED);
 
         verify(prWorkflowOrchestrator).runAll(bot, payload);
     }
@@ -488,43 +569,17 @@ class BotWebhookServiceTest {
             return payload;
         }
 
-        @Test
-        void emptyFilter_proceeds() {
+        @ParameterizedTest(name = "filter \"{0}\", target {1}")
+        @CsvSource(nullValues = "NULL", value = {
+                "'', develop",
+                "NULL, develop",
+                "*, releases/1.2",
+                "releases/*, releases/1.2",
+                "refs/heads/develop, develop"})
+        void filterAdmittingTheTargetBranch_proceeds(String branchFilter, String targetBranch) {
             Bot bot = createBot("b", "ai_bot");
-            bot.setBranchFilter("");
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("develop"));
-            verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
-        }
-
-        @Test
-        void nullFilter_proceeds() {
-            Bot bot = createBot("b", "ai_bot");
-            bot.setBranchFilter(null);
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("develop"));
-            verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
-        }
-
-        @Test
-        void wildcardFilter_proceeds() {
-            Bot bot = createBot("b", "ai_bot");
-            bot.setBranchFilter("*");
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("releases/1.2"));
-            verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
-        }
-
-        @Test
-        void matchingTargetBranch_proceeds() {
-            Bot bot = createBot("b", "ai_bot");
-            bot.setBranchFilter("releases/*");
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("releases/1.2"));
-            verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
-        }
-
-        @Test
-        void fullRefFilter_matchesShortTargetBranch_proceeds() {
-            Bot bot = createBot("b", "ai_bot");
-            bot.setBranchFilter("refs/heads/develop");
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("develop"));
+            bot.setBranchFilter(branchFilter);
+            botWebhookService.reviewPullRequest(bot, prPayloadWithBase(targetBranch), WebhookEventKind.PR_SYNCHRONIZED);
             verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
         }
 
@@ -532,17 +587,63 @@ class BotWebhookServiceTest {
         void nonMatchingTargetBranch_skipsWorkflowAndClients() {
             Bot bot = createBot("b", "ai_bot");
             bot.setBranchFilter("releases/*");
-            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("main"));
+            botWebhookService.reviewPullRequest(bot, prPayloadWithBase("main"), WebhookEventKind.PR_SYNCHRONIZED);
             verify(prWorkflowOrchestrator, never()).runAll(any(Bot.class), any(WebhookPayload.class));
             verify(aiClientFactory, never()).getClient(any());
-            verify(giteaClientFactory, never()).getApiClient(any());
+            verify(repositoryPlatformFactory, never()).getApiClient(any());
         }
 
         @Test
         void nonMatchingFilter_noBaseRef_skipsWorkflow() {
             Bot bot = createBot("b", "ai_bot");
             bot.setBranchFilter("develop");
-            botWebhookService.reviewPullRequest(bot, prPayloadNoBase());
+            botWebhookService.reviewPullRequest(bot, prPayloadNoBase(), WebhookEventKind.PR_SYNCHRONIZED);
+            verify(prWorkflowOrchestrator, never()).runAll(any(Bot.class), any(WebhookPayload.class));
+        }
+
+        /** A "review again" comment on GitHub: the pull request is derived from the issue. */
+        private WebhookPayload prPayloadWithoutHeadAndBase() {
+            WebhookPayload payload = new WebhookPayload();
+            WebhookPayload.Repository repository = new WebhookPayload.Repository();
+            repository.setName("my-repo");
+            repository.setOwner(owner("Test"));
+            payload.setRepository(repository);
+            WebhookPayload.PullRequest pr = new WebhookPayload.PullRequest();
+            pr.setNumber(42L);
+            payload.setPullRequest(pr);
+            return payload;
+        }
+
+        private void stubPullRequestDetails(String baseRef) {
+            when(repositoryApiClient.getPullRequestDetails("Test", "my-repo", 42L))
+                    .thenReturn(Optional.of(new org.remus.giteabot.repository.model.PullRequestDetails(
+                            "title", "body", org.remus.giteabot.repository.model.PullRequestState.OPEN,
+                            "feature/x", "abc123", baseRef, "def456")));
+        }
+
+        @Test
+        void payloadWithoutHeadAndBase_isHydratedBeforeTheFilter_andProceedsOnAMatch() {
+            Bot bot = createBot("b", "ai_bot");
+            bot.setBranchFilter("main");
+            stubPullRequestDetails("main");
+            WebhookPayload payload = prPayloadWithoutHeadAndBase();
+
+            botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_SYNCHRONIZED);
+
+            verify(prWorkflowOrchestrator).runAll(bot, payload);
+            assertEquals("feature/x", payload.getPullRequest().getHead().getRef());
+            assertEquals("abc123", payload.getPullRequest().getHead().getSha());
+            assertEquals("main", payload.getPullRequest().getBase().getRef());
+        }
+
+        @Test
+        void payloadWithoutHeadAndBase_isHydratedBeforeTheFilter_andSkippedOnAMismatch() {
+            Bot bot = createBot("b", "ai_bot");
+            bot.setBranchFilter("releases/*");
+            stubPullRequestDetails("main");
+
+            botWebhookService.reviewPullRequest(bot, prPayloadWithoutHeadAndBase(), WebhookEventKind.PR_SYNCHRONIZED);
+
             verify(prWorkflowOrchestrator, never()).runAll(any(Bot.class), any(WebhookPayload.class));
         }
 
@@ -557,7 +658,7 @@ class BotWebhookServiceTest {
             WebhookPayload.Head head = new WebhookPayload.Head();
             head.setRef("feature/x");
             payload.getPullRequest().setHead(head);
-            botWebhookService.reviewPullRequest(bot, payload);
+            botWebhookService.reviewPullRequest(bot, payload, WebhookEventKind.PR_SYNCHRONIZED);
             verify(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
         }
     }
@@ -569,7 +670,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -578,8 +679,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -629,7 +730,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -638,8 +739,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -665,7 +766,7 @@ class BotWebhookServiceTest {
         makeWriterBot(bot);
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -688,7 +789,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -717,8 +818,9 @@ class BotWebhookServiceTest {
         session.setSessionType(AgentSession.AgentSessionType.WRITER);
         session.setIssueAuthorUsername("tom");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
+        // No whitelist: every commenter may answer the writer.
+        when(botService.isUsernameInSet(any(), eq("tom"))).thenReturn(true);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.of(session));
         when(agentSessionService.claimSessionForUpdate("Test", "my-repo", 12L,
                 AgentSession.AgentSessionType.WRITER)).thenReturn(Optional.empty());
@@ -735,9 +837,9 @@ class BotWebhookServiceTest {
         makeWriterBot(bot);
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
-        Path workspace = Path.of("/tmp/writer-test-workspace");
+        Workspace workspace = Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"));
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -746,7 +848,7 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
                 .thenReturn(WorkspaceResult.success(workspace));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
@@ -779,7 +881,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession codingSession = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L))
                 .thenReturn(Optional.of(codingSession));
@@ -799,7 +901,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -808,8 +910,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -833,7 +935,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -842,8 +944,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096)))
@@ -863,7 +965,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -872,8 +974,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -894,12 +996,12 @@ class BotWebhookServiceTest {
         makeWriterBot(bot);
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
-        Path workspace = Path.of("/tmp/writer-test-workspace");
+        Workspace workspace = Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"));
         String contextRequest = """
                 {"qualityAssessment":"Needs context","requestTools":[{"id":"1","tool":"cat","args":["README.md"]}],"readyToCreate":true}
                 """;
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -908,7 +1010,7 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
                 .thenReturn(WorkspaceResult.success(workspace));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
@@ -932,7 +1034,7 @@ class BotWebhookServiceTest {
         makeWriterBot(bot);
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
-        Path workspace = Path.of("/tmp/writer-test-workspace");
+        Workspace workspace = Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"));
         String contextRequest = """
                 {"qualityAssessment":"Needs context","requestTools":[{"id":"1","tool":"cat","args":["README.md"]}],"readyToCreate":false}
                 """;
@@ -940,7 +1042,7 @@ class BotWebhookServiceTest {
                 {"qualityAssessment":"Ready","revisedIssueDraft":"## Goal\\nDo something testable","assumptions":[],"openQuestions":[],"readyToCreate":true}
                 """;
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -949,7 +1051,7 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
                 .thenReturn(WorkspaceResult.success(workspace));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
@@ -978,8 +1080,9 @@ class BotWebhookServiceTest {
         session.setSessionType(AgentSession.AgentSessionType.WRITER);
         session.setIssueAuthorUsername("tom");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
+        // No whitelist: every commenter may answer the writer.
+        when(botService.isUsernameInSet(any(), eq("tom"))).thenReturn(true);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.of(session));
         when(agentSessionService.claimSessionForUpdate("Test", "my-repo", 12L,
                 AgentSession.AgentSessionType.WRITER)).thenReturn(Optional.of(session));
@@ -988,8 +1091,8 @@ class BotWebhookServiceTest {
         when(agentSessionService.compactContextWindow(any())).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096)))
                 .thenThrow(new RuntimeException("follow-up failure"));
@@ -1016,7 +1119,6 @@ class BotWebhookServiceTest {
                         java.util.Map.of(), "mcp:github:search")
         ));
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(mcpOrchestrationService.discoverTools(mcpConfiguration)).thenReturn(discovered);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
@@ -1042,14 +1144,14 @@ class BotWebhookServiceTest {
             prCommentPayload = buildPrCommentPayload(OWNER, REPO, PR_NUMBER, COMMENT_ID,
                     "@claude_bot please do something");
             // Both factories return the shared repository client mock
-            lenient().when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+            lenient().when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
             lenient().when(aiClientFactory.getClient(any())).thenReturn(null); // not reached in these tests
         }
 
         /** For tests where the agent path is taken, stub workspace to fail quickly. */
         private void stubAgentPath(AgentSession session) {
             lenient().when(workspaceService.prepareWorkspace(any(), any(), any(), any(), any()))
-                    .thenReturn(org.remus.giteabot.agent.validation.WorkspaceResult.failure("routing test"));
+                    .thenReturn(org.remus.giteabot.agent.validation.model.WorkspaceResult.failure("routing test"));
         }
 
         @Test
@@ -1085,6 +1187,30 @@ class BotWebhookServiceTest {
             verify(agentSessionService).setStatus(any(AgentSession.class),
                     eq(AgentSession.AgentSessionStatus.UPDATING));
             verify(sessionService, never()).getOrCreateSession(any(), any(), any(), any());
+        }
+
+        @Test
+        void onGitLab_continuesTheSessionThatOwnsTheMergeRequest_notTheIssueWithItsNumber() {
+            // Issue #12's session opened merge request !140; issue #140 has a session of its
+            // own. GitLab numbers issues and merge requests separately.
+            Bot bot = createBot("bot", "claude_bot");
+            doReturn(false).when(repositoryPlatform).sharesIssueAndPullRequestNumbers();
+            AgentSession owning = new AgentSession(OWNER, REPO, 12L, "owning issue");
+            owning.setPrNumber(PR_NUMBER);
+            AgentSession unrelated = new AgentSession(OWNER, REPO, PR_NUMBER, "unrelated issue");
+            lenient().when(agentSessionService.getSessionByIssue(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.of(unrelated));
+            when(agentSessionService.getSessionByIssue(OWNER, REPO, 12L)).thenReturn(Optional.of(owning));
+            when(agentSessionService.getSessionByPr(OWNER, REPO, PR_NUMBER)).thenReturn(Optional.of(owning));
+            stubAgentPath(owning);
+
+            botWebhookService.handlePrComment(bot, prCommentPayload);
+
+            verify(agentSessionService).setStatus(owning, AgentSession.AgentSessionStatus.UPDATING);
+            verify(agentSessionService, never()).setStatus(eq(unrelated), any());
+            // Replies go to the session's issue, never to issue #140.
+            verify(repositoryApiClient).postIssueComment(eq(OWNER), eq(REPO), eq(12L), any());
+            verify(repositoryApiClient, never()).postIssueComment(any(), any(), eq(PR_NUMBER), any());
         }
 
         @Test
@@ -1178,7 +1304,7 @@ class BotWebhookServiceTest {
 
         @Test
         void noAgentSession_whitelist_nonAuthorNotInWhitelist_isIgnored() {
-            // Whitelist configured and commenter is neither PR author nor in whitelist → rejected.
+            // Whitelist configured and commenter is not in it → rejected.
             WebhookPayload nonAuthorPayload = buildPrCommentPayload(OWNER, REPO, PR_NUMBER, COMMENT_ID,
                     "@claude_bot please review");
             nonAuthorPayload.getComment().getUser().setLogin("stranger");
@@ -1197,27 +1323,23 @@ class BotWebhookServiceTest {
         }
 
         @Test
-        void noAgentSession_whitelist_prAuthorNotInWhitelist_isAllowed() {
-            // Whitelist configured but commenter IS the PR author (not in whitelist) → allowed.
+        void noAgentSession_whitelist_prAuthorNotInWhitelist_isIgnored() {
+            // The whitelist is strict: being the PR author does not get a commenter past it.
             WebhookPayload authorPayload = buildPrCommentPayload(OWNER, REPO, PR_NUMBER, COMMENT_ID,
                     "@claude_bot please review");
             // PR author is "tom" (default), commenter is also "tom"
             // Whitelist does NOT contain "tom"
 
-            when(agentSessionService.getSessionByIssue(OWNER, REPO, PR_NUMBER))
-                    .thenReturn(Optional.empty());
-            when(agentSessionService.getSessionByPr(OWNER, REPO, PR_NUMBER))
-                    .thenReturn(Optional.empty());
-
             Bot bot = createBot("bot", "claude_bot");
             bot.setUserWhitelist("alice, bob");
             Set<String> allowedSet = Set.of("alice", "bob");
             when(botService.getAllowedUsernames(bot)).thenReturn(allowedSet);
+            when(botService.isUsernameInSet(eq(allowedSet), eq("tom"))).thenReturn(false);
 
             botWebhookService.handlePrComment(bot, authorPayload);
 
-            // PR author is allowed even though not in the whitelist
-            verify(sessionService).getOrCreateSession(OWNER, REPO, PR_NUMBER, "system-prompt:1");
+            verify(sessionService, never()).getOrCreateSession(any(), any(), any(), any());
+            verify(agentSessionService, never()).getSessionByPr(any(), any(), any());
         }
 
         @Test
@@ -1264,8 +1386,65 @@ class BotWebhookServiceTest {
             // Code-review path MUST NOT be entered
             verify(sessionService, never()).getOrCreateSession(any(), any(), any(), any());
             // Unrecognised-command reply MUST be posted
-            verify(repositoryApiClient).postIssueComment(eq(OWNER), eq(REPO), eq(PR_NUMBER),
+            verify(repositoryApiClient).postPullRequestComment(eq(OWNER), eq(REPO), eq(PR_NUMBER),
                     org.mockito.ArgumentMatchers.contains("did not understand"));
+        }
+
+        @Test
+        void unrecognisedCommandReply_usesProviderMentionNameOverBotUsername() {
+            when(agentSessionService.getSessionByIssue(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            when(agentSessionService.getSessionByPr(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            org.mockito.Mockito.doReturn(Optional.of("AI Bot")).when(repositoryPlatform).getBotMentionName();
+
+            Bot bot = createBotWithWorkflows("e2e-bot", "claude_bot",
+                    java.util.List.of("e2e-test"));
+
+            botWebhookService.handlePrComment(bot, prCommentPayload);
+
+            org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(repositoryApiClient).postPullRequestComment(eq(OWNER), eq(REPO), eq(PR_NUMBER), body.capture());
+            assertThat(body.getValue()).contains("`@AI Bot rerun-tests`").doesNotContain("@claude_bot");
+        }
+
+        @Test
+        void unrecognisedCommandReply_providerMentionLookupFails_stillPostsWithNeutralName() {
+            when(agentSessionService.getSessionByIssue(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            when(agentSessionService.getSessionByPr(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            org.mockito.Mockito.doThrow(new IllegalStateException("401")).when(repositoryPlatform).getBotMentionName();
+
+            Bot bot = createBotWithWorkflows("e2e-bot", "claude_bot",
+                    java.util.List.of("e2e-test"));
+
+            botWebhookService.handlePrComment(bot, prCommentPayload);
+
+            org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(repositoryApiClient).postPullRequestComment(eq(OWNER), eq(REPO), eq(PR_NUMBER), body.capture());
+            assertThat(body.getValue()).contains("`@bot rerun-tests`").doesNotContain("@claude_bot");
+        }
+
+        @Test
+        void unrecognisedCommandReply_withoutProviderMentionName_usesTheAccountsUsername() {
+            when(agentSessionService.getSessionByIssue(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            when(agentSessionService.getSessionByPr(OWNER, REPO, PR_NUMBER))
+                    .thenReturn(Optional.empty());
+            org.mockito.Mockito.doReturn(Optional.empty()).when(repositoryPlatform).getBotMentionName();
+
+            Bot bot = createBotWithWorkflows("e2e-bot", "claude_bot",
+                    java.util.List.of("e2e-test"));
+            // The token's account, not the integration's configured username, names the bot.
+            when(repositoryApiClient.getAuthenticatedUser(any()))
+                    .thenReturn(new org.remus.giteabot.repository.model.RepositoryUser("id-1", "token_account", null, null));
+
+            botWebhookService.handlePrComment(bot, prCommentPayload);
+
+            org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(repositoryApiClient).postPullRequestComment(eq(OWNER), eq(REPO), eq(PR_NUMBER), body.capture());
+            assertThat(body.getValue()).contains("`@token_account rerun-tests`").doesNotContain("@claude_bot");
         }
 
         @Test
@@ -1283,7 +1462,7 @@ class BotWebhookServiceTest {
             botWebhookService.handlePrComment(bot, prCommentPayload);
 
             verify(sessionService).getOrCreateSession(OWNER, REPO, PR_NUMBER, "system-prompt:1");
-            verify(repositoryApiClient, never()).postIssueComment(any(), any(), any(),
+            verify(repositoryApiClient, never()).postPullRequestComment(any(), any(), any(),
                     org.mockito.ArgumentMatchers.contains("did not understand"));
         }
 
@@ -1450,13 +1629,28 @@ class BotWebhookServiceTest {
     }
 
     @Test
-    void inlineComment_nonAuthorComment_ignored() {
+    void inlineComment_fromSomeoneOtherThanTheAuthor_isAnswered() {
         Bot bot = createBotWithWorkflows("agentic-bot", "claude_bot",
                 java.util.List.of("agentic-review"));
         WebhookPayload payload = buildInlineCommentPayload("Test", "my-repo", 140L,
                 1055L, "Why?");
         payload.getComment().getUser().setLogin("stranger");
         payload.getSender().setLogin("stranger");
+
+        botWebhookService.handleInlineComment(bot, payload);
+
+        verify(prWorkflowOrchestrator).run(eq(bot), eq(payload), eq(AgentReviewWorkflow.KEY), any());
+    }
+
+    @Test
+    void inlineComment_fromSomeoneNotOnTheWhitelist_isIgnored() {
+        Bot bot = createBotWithWorkflows("agentic-bot", "claude_bot",
+                java.util.List.of("agentic-review"));
+        WebhookPayload payload = buildInlineCommentPayload("Test", "my-repo", 140L,
+                1055L, "Why?");
+        payload.getComment().getUser().setLogin("stranger");
+        payload.getSender().setLogin("stranger");
+        when(botService.getAllowedUsernames(bot)).thenReturn(Set.of("maintainer"));
 
         botWebhookService.handleInlineComment(bot, payload);
 
@@ -1564,7 +1758,7 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -1573,8 +1767,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -1587,12 +1781,12 @@ class BotWebhookServiceTest {
 
         var order = inOrder(eventHookPublisher);
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L),
                 argThat(data -> Long.valueOf(12L).equals(data.get("issueNumber"))
                         && "Vague issue".equals(data.get("issueTitle"))));
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L),
                 argThat(data -> Long.valueOf(12L).equals(data.get("issueNumber"))
                         && !data.containsKey("error")));
@@ -1604,20 +1798,20 @@ class BotWebhookServiceTest {
         makeWriterBot(bot);
         WebhookPayload payload = buildIssuePayload("Test", "my-repo", 12L, "Vague issue", "Do something");
 
-        when(giteaClientFactory.getApiClient(any())).thenThrow(new RuntimeException("gitea down"));
+        when(repositoryPlatformFactory.getPlatform(any())).thenThrow(new RuntimeException("gitea down"));
 
         botWebhookService.handleIssueAssigned(bot, payload);
 
         var order = inOrder(eventHookPublisher);
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L), anyMap());
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_FAILED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_FAILED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L),
                 argThat(data -> "gitea down".equals(data.get("error"))));
         verify(eventHookPublisher, never()).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
                 any(), any(), any(), any(), any(), anyMap());
     }
 
@@ -1645,7 +1839,6 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssueCreationPayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -1654,8 +1847,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -1685,6 +1878,22 @@ class BotWebhookServiceTest {
     }
 
     @Test
+    void issueCreated_botAccountUnresolvable_recordsErrorAndRunsNoWorkflow() {
+        Bot bot = createBot("writer", "writer_bot");
+        makeWriterBot(bot);
+        bot.setRunOnIssueCreation(true);
+        when(repositoryApiClient.getAuthenticatedUser(any())).thenThrow(new IllegalStateException("provider down"));
+        WebhookPayload payload = buildIssueCreationPayload("Test", "my-repo", 12L, "Vague issue", "Do something");
+
+        botWebhookService.handleIssueCreated(bot, payload);
+
+        // Without the bot's account there is no assignee to hand the workflows.
+        verify(botService).recordError(eq(bot), org.mockito.ArgumentMatchers.contains("provider down"));
+        verify(agentSessionService, never()).getSessionByIssue(any(), any(), any());
+        verify(repositoryApiClient, never()).createIssue(any(), any(), any(), any());
+    }
+
+    @Test
     void issueCreation_publishesStartedAndCompletedEventsOnSuccess() {
         Bot bot = createBot("writer", "writer_bot");
         makeWriterBot(bot);
@@ -1692,7 +1901,6 @@ class BotWebhookServiceTest {
         WebhookPayload payload = buildIssueCreationPayload("Test", "my-repo", 12L, "Vague issue", "Do something");
         AgentSession session = new AgentSession("Test", "my-repo", 12L, "Vague issue");
 
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repositoryApiClient);
         when(aiClientFactory.getClient(any())).thenReturn(aiClient);
         when(agentSessionService.getSessionByIssue("Test", "my-repo", 12L)).thenReturn(Optional.empty());
         when(repositoryApiClient.getIssueDetails("Test", "my-repo", 12L))
@@ -1701,8 +1909,8 @@ class BotWebhookServiceTest {
                 AgentSession.AgentSessionType.WRITER, "tom")).thenReturn(session);
         when(repositoryApiClient.getDefaultBranch("Test", "my-repo")).thenReturn("main");
         when(workspaceService.prepareWorkspace(
-                eq(repositoryApiClient), eq("Test"), eq("my-repo"), eq("main"), any()))
-                .thenReturn(WorkspaceResult.success(Path.of("/tmp/writer-test-workspace")));
+                eq(repositoryPlatform), eq("Test"), eq("my-repo"), eq("main"), any()))
+                .thenReturn(WorkspaceResult.success(Workspace.unmanaged(Path.of("/tmp/writer-test-workspace"))));
         when(repositoryApiClient.getRepositoryTree("Test", "my-repo", "main")).thenReturn(java.util.List.of());
         when(agentSessionService.toAiMessages(session)).thenReturn(java.util.List.of());
         when(aiClient.chat(any(), any(), startsWith("Writer prompt"), any(), eq(4096))).thenReturn("""
@@ -1715,12 +1923,12 @@ class BotWebhookServiceTest {
 
         var order = inOrder(eventHookPublisher);
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_STARTED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L),
                 argThat(data -> Long.valueOf(12L).equals(data.get("issueNumber"))
                         && "Vague issue".equals(data.get("issueTitle"))));
         order.verify(eventHookPublisher).publish(
-                eq(org.remus.giteabot.eventhook.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
+                eq(org.remus.giteabot.eventhook.model.EventHookEventType.ISSUE_ASSIGNMENT_COMPLETED),
                 eq(bot), eq("Test"), eq("my-repo"), isNull(), eq(12L),
                 argThat(data -> Long.valueOf(12L).equals(data.get("issueNumber"))
                         && !data.containsKey("error")));
@@ -1741,79 +1949,97 @@ class BotWebhookServiceTest {
         verify(eventHookPublisher, never()).publish(any(), any(), any(), any(), any(), any(), anyMap());
     }
 
-    /**
-     * The audit session id is thread-local state on a worker that serves many webhook
-     * tasks in a row: it must cover the whole task and be gone before the worker takes
-     * the next one. The bounded provider-retry backoff keeps a task alive for minutes,
-     * which makes a leftover session id far likelier to be inherited by unrelated later
-     * work — every entrypoint that sets it therefore clears it in a {@code finally}.
-     */
     @Nested
-    class AuditSessionLifecycle {
+    class LearningCommandTests {
 
-        @AfterEach
-        void clearAuditContext() {
-            AiAuditContext.clear();
+        private WebhookPayload feedbackPayload() {
+            return buildPrCommentPayload("Test", "my-repo", 140L, 1055L,
+                    "@claude_bot feedback O1234 useful");
         }
 
         @Test
-        void reviewPullRequest_tagsTheRunWithTheSessionAndClearsItAfterwards() {
-            Bot bot = createBot("review-bot", "claude_bot");
-            WebhookPayload payload = buildPrCommentPayload("Test", "my-repo", 140L, 9L, "please review");
-            AtomicReference<String> duringRun = new AtomicReference<>();
-            doAnswer(invocation -> {
-                duringRun.set(AiAuditContext.getSessionId());
-                return java.util.List.of();
-            }).when(prWorkflowOrchestrator).runAll(any(Bot.class), any(WebhookPayload.class));
+        void handledCommandIsReportedAsConsumed() {
+            WebhookPayload payload = feedbackPayload();
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(true);
 
-            botWebhookService.reviewPullRequest(bot, payload);
+            assertTrue(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"), payload,
+                    PullRequestCommentKind.PR_COMMENT,
+                    "@AI_Bot"));
 
-            assertEquals("Test/my-repo#140", duringRun.get());
-            assertNull(AiAuditContext.getSessionId(), "the audit session must not outlive the webhook task");
+            verify(feedbackCommandHandler).tryHandle(any(), eq(payload),
+                    eq(PullRequestCommentKind.PR_COMMENT),
+                    eq("@AI_Bot"));
         }
 
         @Test
-        void handleIssueComment_clearsTheSessionAfterwards() {
-            Bot bot = createBot("coder", "coder_bot");
-            org.remus.giteabot.prworkflow.config.WorkflowConfiguration emptyIssueConfiguration =
-                    namedConfiguration(104L, "empty-issue-cfg");
-            bot.setIssueWorkflowConfiguration(emptyIssueConfiguration);
-            when(workflowSelectionService.enabledWorkflowKeys(104L)).thenReturn(java.util.List.of());
-            WebhookPayload payload = buildIssueCommentPayload("Test", "my-repo", 12L,
-                    "Implement feature", "Body", "tom", "Please continue");
+        void ordinaryCommentIsNotConsumed() {
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(false);
+            when(learningCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(false);
 
-            botWebhookService.handleIssueComment(bot, payload);
-
-            assertNull(AiAuditContext.getSessionId(), "the audit session must not outlive the webhook task");
+            assertFalse(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"),
+                    feedbackPayload(),
+                    PullRequestCommentKind.PR_COMMENT, null));
         }
 
         @Test
-        void handleIssueCreated_earlyReturnStillClearsTheSession() {
-            Bot bot = createBot("writer", "writer_bot");
-            bot.setRunOnIssueCreation(false);
-            WebhookPayload payload = buildIssueCreationPayload("Test", "my-repo", 12L,
-                    "Vague issue", "Body");
+        void aLessonCommandIsConsumedThroughTheSameSeam() {
+            WebhookPayload payload = buildPrCommentPayload("Test", "my-repo", 140L, 1056L,
+                    "@claude_bot learning activate L17@1");
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(false);
+            when(learningCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(true);
 
-            botWebhookService.handleIssueCreated(bot, payload);
+            assertTrue(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"),
+                    payload, PullRequestCommentKind.INLINE_COMMENT, "@AI_Bot"));
 
-            assertNull(AiAuditContext.getSessionId(), "an early return must not leave the session behind");
+            verify(learningCommandHandler).tryHandle(any(), eq(payload),
+                    eq(PullRequestCommentKind.INLINE_COMMENT), eq("@AI_Bot"));
         }
 
         @Test
-        void handlePrComment_earlyReturnStillClearsTheSession() {
-            Bot bot = createBotWithWorkflows("writer", "writer_bot", java.util.List.of());
-            WebhookPayload payload = buildPrCommentPayload("Test", "my-repo", 140L, 9L, "hello bot");
+        void aFeedbackCommandNeverReachesTheLessonHandler() {
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(true);
 
-            botWebhookService.handlePrComment(bot, payload);
+            assertTrue(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"),
+                    feedbackPayload(), PullRequestCommentKind.PR_COMMENT, null));
 
-            assertNull(AiAuditContext.getSessionId(), "an early return must not leave the session behind");
+            verify(learningCommandHandler, never()).tryHandle(any(), any(), any(), any());
+        }
+
+        @Test
+        void aFailingLessonCommandIsStillConsumed() {
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any())).thenReturn(false);
+            when(learningCommandHandler.tryHandle(any(), any(), any(), any()))
+                    .thenThrow(new IllegalStateException("lesson store unavailable"));
+
+            assertTrue(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"),
+                    feedbackPayload(), PullRequestCommentKind.PR_COMMENT, null));
+        }
+
+        @Test
+        void aFailingLearningCommandIsStillConsumed() {
+            when(feedbackCommandHandler.tryHandle(any(), any(), any(), any()))
+                    .thenThrow(new IllegalStateException("feedback store unavailable"));
+
+            // Falling through would forward feedback text into an AI conversation.
+            assertTrue(botWebhookService.tryHandleLearningCommand(createBot("bot", "claude_bot"),
+                    feedbackPayload(),
+                    PullRequestCommentKind.PR_COMMENT, null));
         }
     }
 
     private Bot createBot(String name, String username) {
+        // The platform reports the bot's account under the same username.
+        lenient().when(repositoryApiClient.getAuthenticatedUser(any()))
+                .thenReturn(new org.remus.giteabot.repository.model.RepositoryUser("id-" + username, username, null, null));
         Bot bot = new Bot();
         bot.setName(name);
-        bot.setUsername(username);
+        GitIntegration gitIntegration = new GitIntegration();
+        gitIntegration.setName("test-git");
+        bot.setGitIntegration(gitIntegration);
+        // A bot always has an AI integration (not nullable); the audit trigger reads its name.
+        AiIntegration aiIntegration = new AiIntegration();
+        aiIntegration.setName("test-ai");
+        bot.setAiIntegration(aiIntegration);
         SystemPrompt systemPrompt = new SystemPrompt();
         systemPrompt.setId(1L);
         systemPrompt.setReviewSystemPrompt("Review prompt");
@@ -1827,7 +2053,6 @@ class BotWebhookServiceTest {
 
     private static WebhookPayload openedPrPayload() {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("opened");
         WebhookPayload.Repository repository = new WebhookPayload.Repository();
         repository.setName("my-repo");
         WebhookPayload.Owner owner = new WebhookPayload.Owner();
@@ -1850,17 +2075,17 @@ class BotWebhookServiceTest {
         bot.setWorkflowConfiguration(emptyPrConfiguration);
     }
 
-    private org.remus.giteabot.prworkflow.config.WorkflowConfiguration namedConfiguration(
+    private org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration namedConfiguration(
             Long id, String name) {
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration cfg =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         cfg.setId(id);
         cfg.setName(name);
         return cfg;
     }
 
     /**
-     * Builds a Bot with an explicit {@link org.remus.giteabot.prworkflow.config.WorkflowConfiguration}
+     * Builds a Bot with an explicit {@link org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration}
      * whose enabled keys are stubbed on {@link #workflowSelectionService}. Used to verify
      * the workflow-guard logic in {@code BotWebhookService} which must refuse to fall
      * into the code-review path when the {@code review} workflow is not enabled.
@@ -1868,8 +2093,8 @@ class BotWebhookServiceTest {
     private Bot createBotWithWorkflows(String name, String username,
                                        java.util.List<String> enabledWorkflowKeys) {
         Bot bot = createBot(name, username);
-        org.remus.giteabot.prworkflow.config.WorkflowConfiguration cfg =
-                new org.remus.giteabot.prworkflow.config.WorkflowConfiguration();
+        org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration cfg =
+                new org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration();
         cfg.setId(42L);
         cfg.setName(name + "-cfg");
         bot.setWorkflowConfiguration(cfg);
@@ -1899,7 +2124,6 @@ class BotWebhookServiceTest {
                                                   long prNumber, long commentId,
                                                   String commentBody) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("created");
 
         // Sender
         WebhookPayload.Owner sender = new WebhookPayload.Owner();
@@ -1941,7 +2165,7 @@ class BotWebhookServiceTest {
 
         // Comment
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(commentId);
+        comment.setId(CommentId.NumericCommentId.of(commentId));
         comment.setBody(commentBody);
         WebhookPayload.Owner commentUser = new WebhookPayload.Owner();
         commentUser.setLogin("tom");
@@ -1954,7 +2178,6 @@ class BotWebhookServiceTest {
     private WebhookPayload buildIssueCreationPayload(String owner, String repo,
                                                      long issueNumber, String title, String body) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("opened");
 
         WebhookPayload.Repository repository = new WebhookPayload.Repository();
         repository.setName(repo);
@@ -1976,7 +2199,6 @@ class BotWebhookServiceTest {
     private WebhookPayload buildIssuePayload(String owner, String repo,
                                              long issueNumber, String title, String body) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("assigned");
 
         WebhookPayload.Repository repository = new WebhookPayload.Repository();
         repository.setName(repo);
@@ -1990,9 +2212,8 @@ class BotWebhookServiceTest {
         issue.setNumber(issueNumber);
         issue.setTitle(title);
         issue.setBody(body);
-        WebhookPayload.Owner assignee = new WebhookPayload.Owner();
-        assignee.setLogin("writer_bot");
-        issue.setAssignee(assignee);
+        // The id of the account createBot("…", "writer_bot") makes the platform report.
+        issue.setAssignee(WebhookPayload.Owner.of("id-writer_bot", "writer_bot"));
         payload.setIssue(issue);
 
         return payload;
@@ -2002,9 +2223,8 @@ class BotWebhookServiceTest {
                                                     long issueNumber, String title, String body,
                                                     String commenter, String commentBody) {
         WebhookPayload payload = buildIssuePayload(owner, repo, issueNumber, title, body);
-        payload.setAction("created");
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(42L);
+        comment.setId(CommentId.NumericCommentId.of(42L));
         comment.setBody(commentBody);
         WebhookPayload.Owner commentUser = new WebhookPayload.Owner();
         commentUser.setLogin(commenter);
@@ -2021,7 +2241,6 @@ class BotWebhookServiceTest {
                                                       long prNumber, long commentId,
                                                       String commentBody) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("created");
         WebhookPayload.Owner sender = new WebhookPayload.Owner();
         sender.setLogin("tom");
         payload.setSender(sender);
@@ -2045,7 +2264,7 @@ class BotWebhookServiceTest {
         pr.setBase(base);
         payload.setPullRequest(pr);
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(commentId);
+        comment.setId(CommentId.NumericCommentId.of(commentId));
         comment.setBody(commentBody);
         WebhookPayload.Owner commentUser = new WebhookPayload.Owner();
         commentUser.setLogin("tom");
@@ -2061,7 +2280,6 @@ class BotWebhookServiceTest {
                                                         long prNumber,
                                                         String reviewContent) {
         WebhookPayload payload = new WebhookPayload();
-        payload.setAction("submitted");
         WebhookPayload.Owner sender = new WebhookPayload.Owner();
         sender.setLogin("reviewer");
         payload.setSender(sender);

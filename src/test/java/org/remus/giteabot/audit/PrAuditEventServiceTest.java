@@ -3,9 +3,14 @@ package org.remus.giteabot.audit;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.remus.giteabot.audit.entity.PrAuditEvent;
+import org.remus.giteabot.audit.model.ActorType;
+import org.remus.giteabot.audit.model.AuditEventType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.domain.Sort;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.jdbc.Sql;
 
 import java.nio.charset.StandardCharsets;
@@ -22,12 +27,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest
+@ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Sql(statements = "DELETE FROM pr_audit_events", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
 class PrAuditEventServiceTest {
 
     @Autowired
     private PrAuditEventService auditService;
+
+    @Autowired
+    private PrAuditEventRepository auditRepository;
 
     @Test
     void shouldEmitAndPersistAuditEvent() {
@@ -39,7 +48,7 @@ class PrAuditEventServiceTest {
                 .eventPayloadJson(PrAuditEventService.toJson(Map.of("workflow_key", "review")))
                 .build());
 
-        List<PrAuditEvent> events = auditService.findByBotAndRepoAndPr(1L, "emitter", "repo-a", 1L);
+        List<PrAuditEvent> events = auditRepository.findAll(Sort.by("id"));
         assertThat(events).hasSize(1);
         PrAuditEvent event = events.getFirst();
         assertThat(event.getEventType()).isEqualTo(AuditEventType.PR_WORKFLOW_RUN_STARTED);
@@ -71,7 +80,7 @@ class PrAuditEventServiceTest {
                 .eventPayloadJson(PrAuditEventService.toJson(Map.of("step", 1)))
                 .build());
 
-        List<PrAuditEvent> events = auditService.findByBotAndRepoAndPr(1L, "chainer", "repo-b", 1L);
+        List<PrAuditEvent> events = auditRepository.findAll(Sort.by("id"));
         assertThat(events).hasSize(2);
         assertThat(events.get(0).getPreviousHash()).isNull();
         assertThat(events.get(1).getPreviousHash()).isEqualTo(events.get(0).getHash());
@@ -223,7 +232,7 @@ class PrAuditEventServiceTest {
                 .stepIndex(0).stepName("fetch-diff").stepStatus("INFO")
                 .build());
 
-        List<PrAuditEvent> events = auditService.findByBotAndRepoAndPr(1L, "stepper", "repo-e", 1L);
+        List<PrAuditEvent> events = auditRepository.findAll(Sort.by("id"));
         assertThat(events).hasSize(1);
         PrAuditEvent e = events.getFirst();
         assertThat(e.getStepIndex()).isEqualTo(0);

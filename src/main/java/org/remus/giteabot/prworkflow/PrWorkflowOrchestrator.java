@@ -3,20 +3,30 @@ package org.remus.giteabot.prworkflow;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.admin.AiIntegrationConcurrencyLimiter;
-import org.remus.giteabot.admin.Bot;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.agent.loop.AgentRunContext;
+import org.remus.giteabot.ai.AiAuditContext;
 import org.remus.giteabot.ai.AiRetryContext;
-import org.remus.giteabot.audit.ActorType;
-import org.remus.giteabot.audit.AuditEventType;
-import org.remus.giteabot.audit.PrAuditEvent;
+import org.remus.giteabot.ai.AuditRun;
 import org.remus.giteabot.audit.PrAuditEventService;
-import org.remus.giteabot.eventhook.EventHookEventType;
+import org.remus.giteabot.audit.entity.PrAuditEvent;
+import org.remus.giteabot.audit.model.ActorType;
+import org.remus.giteabot.audit.model.AuditEventType;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.eventhook.EventHookPublisher;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.eventhook.model.EventHookEventType;
 import org.remus.giteabot.notification.WorkflowRetryNotices;
 import org.remus.giteabot.prworkflow.agentreview.AgentReviewWorkflow;
 import org.remus.giteabot.prworkflow.config.WorkflowSelectionService;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowRun;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowStep;
+import org.remus.giteabot.prworkflow.model.PrWorkflowCategory;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
+import org.remus.giteabot.prworkflow.model.PrWorkflowRunStatus;
+import org.remus.giteabot.prworkflow.model.WorkflowResult;
+import org.remus.giteabot.prworkflow.model.WorkflowResultStatus;
 import org.remus.giteabot.prworkflow.review.ReviewWorkflow;
+import org.remus.giteabot.workflowrun.WorkflowRunTriggers;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -83,14 +93,22 @@ public class PrWorkflowOrchestrator {
     }
 
     /**
-     * When one update would trigger both the standard and the agentic review, only the agentic
-     * review runs so the pull request receives a single review.
+     * Whether {@code workflowKey} is among the {@link #enabledWorkflowKeys enabled PR workflows} of
+     * {@code bot}. A failing lookup counts as disabled, so a slash command falls through to the
+     * regular comment handling instead of failing the webhook.
      */
-    static List<String> preferAgenticReview(List<String> workflowKeys) {
-        if (workflowKeys.contains(ReviewWorkflow.KEY) && workflowKeys.contains(AgentReviewWorkflow.KEY)) {
-            return workflowKeys.stream().filter(key -> !ReviewWorkflow.KEY.equals(key)).toList();
+    public static boolean isWorkflowEnabled(Bot bot, String workflowKey,
+                                            WorkflowSelectionService workflowSelectionService) {
+        if (bot == null || workflowKey == null) {
+            return false;
         }
-        return workflowKeys;
+        try {
+            return enabledWorkflowKeys(bot, workflowSelectionService).contains(workflowKey);
+        } catch (RuntimeException e) {
+            log.debug("[Bot '{}'] enabled-check for workflow '{}' failed: {}",
+                    bot.getName(), workflowKey, e.getMessage());
+            return false;
+        }
     }
 
     public PrWorkflowRun run(Bot bot, WebhookPayload payload, String workflowKey) {
@@ -111,32 +129,28 @@ public class PrWorkflowOrchestrator {
                     + "owner=" + owner + ", repo=" + repoName + ", pr=" + prNumber + ")");
         }
 
-        // The integration's slot is taken *before* the run row exists: a job queued
-        // behind the limit must not be reported as RUNNING (UI, audit log, outgoing
-        // webhooks), must not have the waiting time counted into its duration, and —
-        // having no run row yet — cannot be started after the operator cancelled it.
-        return concurrencyLimiter.withPermit(bot.getAiIntegration(),
-                () -> runWithPermit(bot, payload, workflow, hints, owner, repoName, prNumber));
+        // The workflow run (see AiAuditContext) is opened before the integration's slot is taken, so
+        // a job waiting behind the limit shows as QUEUED; the PR run row, its audit events and
+        // webhooks only start once the slot is granted.
+        AuditRun auditRun = AiAuditContext.openRun(workflow.key(), WorkflowRunTriggers.of(bot, payload));
+        try {
+            return concurrencyLimiter.withPermit(bot.getAiIntegration(),
+                    () -> runWithPermit(bot, payload, workflow, hints, owner, repoName, prNumber, auditRun));
+        } catch (WorkflowCancelledException cancelled) {
+            // Interrupted while waiting for the slot (shutdown): the job never started.
+            auditRun.fail("Cancelled: " + cancelled.getMessage());
+            throw cancelled;
+        } finally {
+            auditRun.close();
+        }
     }
 
     /** The run itself, executed while holding the AI integration's slot. */
     private PrWorkflowRun runWithPermit(Bot bot, WebhookPayload payload, PrWorkflow workflow,
                                         Map<String, String> hints, String owner, String repoName,
-                                        Long prNumber) {
-        boolean review = workflow.category() == PrWorkflowCategory.REVIEW;
-        boolean supersedeOtherReviews = review && workflow.supersedesReviews(hints);
-        String lockKey = review ? REVIEW_FAMILY_LOCK_KEY : workflow.key();
-        PrWorkflowRun run = lockManager.withLock(bot.getId(), owner, repoName, prNumber, lockKey, () -> {
-            if (supersedeOtherReviews) {
-                // The newest review request wins regardless of which review workflow produced it.
-                for (PrWorkflow other : registry.all()) {
-                    if (other.category() == PrWorkflowCategory.REVIEW && !other.key().equals(workflow.key())) {
-                        runService.cancelActiveRunsForPr(bot.getId(), owner, repoName, prNumber, other.key());
-                    }
-                }
-            }
-            return runService.start(bot.getId(), owner, repoName, prNumber, workflow.key());
-        });
+                                        Long prNumber, AuditRun auditRun) {
+        PrWorkflowRun run = lockManager.withLock(bot.getId(), owner, repoName, prNumber, workflow.key(),
+                () -> runService.start(bot.getId(), owner, repoName, prNumber, workflow.key()));
         log.debug("[Workflow '{}'] Started run id={}", workflow.key(), run.getId());
 
         auditService.record(PrAuditEvent.builder()
@@ -192,6 +206,9 @@ public class PrWorkflowOrchestrator {
             PrWorkflowRunStatus desired = mapTerminalStatus(result.status());
             PrWorkflowRun completed = runService.complete(run.getId(), desired, result.summary());
             PrWorkflowRunStatus effective = completed.getStatus() != null ? completed.getStatus() : desired;
+            if (effective == PrWorkflowRunStatus.FAILED) {
+                auditRun.fail(completed.getSummary());
+            }
             metrics.recordRun(workflow.key(), effective, Duration.between(startInstant, Instant.now()));
             auditService.record(PrAuditEvent.builder()
                     .eventType(AuditEventType.PR_WORKFLOW_RUN_COMPLETED)
@@ -241,6 +258,7 @@ public class PrWorkflowOrchestrator {
             log.info("[Workflow '{}'] Finished run id={} status={}", workflow.key(), completed.getId(), effective);
             return completed;
         } catch (WorkflowCancelledException cancelled) {
+            auditRun.fail("Cancelled: " + cancelled.getMessage());
             try {
                 runService.appendStep(run.getId(), "cancelled", "INFO", cancelled.getMessage());
             } catch (RuntimeException persistErr) {
@@ -262,6 +280,7 @@ public class PrWorkflowOrchestrator {
             return runService.getById(run.getId());
         } catch (RuntimeException e) {
             String summary = "Workflow failed: " + truncateForSummary(e.getMessage());
+            auditRun.fail(summary);
             try {
                 runService.appendStep(run.getId(), "exception", "ERROR", stackTraceSnippet(e));
                 runService.complete(run.getId(), PrWorkflowRunStatus.FAILED, summary);
@@ -307,7 +326,6 @@ public class PrWorkflowOrchestrator {
         return switch (status) {
             case SUCCESS, SKIPPED -> PrWorkflowRunStatus.SUCCESS;
             case FAILED -> PrWorkflowRunStatus.FAILED;
-            case WAITING_DEPLOY -> PrWorkflowRunStatus.WAITING_DEPLOY;
         };
     }
 

@@ -3,14 +3,16 @@ package org.remus.giteabot.prworkflow.e2e;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.notification.CommentAcknowledgement;
 import org.remus.giteabot.prworkflow.PrWorkflowOrchestrator;
-import org.remus.giteabot.prworkflow.config.WorkflowConfiguration;
 import org.remus.giteabot.prworkflow.config.WorkflowSelectionService;
+import org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.model.CommentId;
 
 import java.util.List;
 import java.util.Map;
@@ -23,6 +25,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.event.WebhookPayloads.commentPayload;
 
 /**
  * Unit tests for the M4 wave-2 slash command handler. The handler must:
@@ -41,23 +44,22 @@ class E2eTestSlashCommandHandlerTest {
 
     private PrWorkflowOrchestrator orchestrator;
     private WorkflowSelectionService selectionService;
-    private GiteaClientFactory giteaClientFactory;
     private RepositoryApiClient repoClient;
     private E2eTestSlashCommandHandler handler;
 
     private Bot bot;
-    private WorkflowConfiguration workflowConfig;
 
     @BeforeEach
     void setUp() {
         orchestrator = mock(PrWorkflowOrchestrator.class);
         selectionService = mock(WorkflowSelectionService.class);
-        giteaClientFactory = mock(GiteaClientFactory.class);
+        RepositoryPlatformFactory repositoryPlatformFactory = mock(RepositoryPlatformFactory.class);
         repoClient = mock(RepositoryApiClient.class);
-        when(giteaClientFactory.getApiClient(any())).thenReturn(repoClient);
-        handler = new E2eTestSlashCommandHandler(orchestrator, selectionService, giteaClientFactory);
+        when(repositoryPlatformFactory.getApiClient(any())).thenReturn(repoClient);
+        handler = new E2eTestSlashCommandHandler(orchestrator, selectionService, repositoryPlatformFactory,
+                new CommentAcknowledgement(repositoryPlatformFactory));
 
-        workflowConfig = new WorkflowConfiguration();
+        WorkflowConfiguration workflowConfig = new WorkflowConfiguration();
         workflowConfig.setId(7L);
         workflowConfig.setName("Full-stack QA");
 
@@ -72,7 +74,7 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void dispatchesOnRerunTests() {
-        WebhookPayload payload = payloadWithComment("@ai-bot rerun-tests please");
+        WebhookPayload payload = commentPayload("@ai-bot rerun-tests please");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -88,7 +90,7 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void dispatchesOnRegenerateTestsWithFeedback() {
-        WebhookPayload payload = payloadWithComment(
+        WebhookPayload payload = commentPayload(
                 "Hey @ai-bot regenerate-tests focus on the checkout flow");
 
         boolean handled = handler.tryHandle(bot, payload);
@@ -104,7 +106,7 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void dispatchesEmptyHintsWhenNoTrailingFeedback() {
-        WebhookPayload payload = payloadWithComment("@ai-bot regenerate-tests");
+        WebhookPayload payload = commentPayload("@ai-bot regenerate-tests");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -118,7 +120,7 @@ class E2eTestSlashCommandHandlerTest {
     @Test
     void dispatchesOnRerunTestSingular() {
         // Common typo: user writes the verb without the trailing 's'.
-        WebhookPayload payload = payloadWithComment("@ai-bot rerun-test");
+        WebhookPayload payload = commentPayload("@ai-bot rerun-test");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -132,7 +134,7 @@ class E2eTestSlashCommandHandlerTest {
     @Test
     void dispatchesOnRegenerateTestSingularWithFeedback() {
         // Common typo: user writes the verb without the trailing 's'.
-        WebhookPayload payload = payloadWithComment(
+        WebhookPayload payload = commentPayload(
                 "@ai-bot regenerate-test focus on the checkout flow");
 
         boolean handled = handler.tryHandle(bot, payload);
@@ -147,7 +149,7 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void ignoresUnrelatedComment() {
-        WebhookPayload payload = payloadWithComment("@ai-bot please review the diff again");
+        WebhookPayload payload = commentPayload("@ai-bot please review the diff again");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -158,7 +160,7 @@ class E2eTestSlashCommandHandlerTest {
     @Test
     void doesNotDispatchWhenE2eDisabledOnConfiguration() {
         when(selectionService.enabledWorkflowKeys(7L)).thenReturn(List.of("review"));
-        WebhookPayload payload = payloadWithComment("@ai-bot rerun-tests");
+        WebhookPayload payload = commentPayload("@ai-bot rerun-tests");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -169,7 +171,7 @@ class E2eTestSlashCommandHandlerTest {
     @Test
     void ignoresWhenBotHasNoWorkflowConfiguration() {
         bot.setWorkflowConfiguration(null);
-        WebhookPayload payload = payloadWithComment("@ai-bot rerun-tests");
+        WebhookPayload payload = commentPayload("@ai-bot rerun-tests");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -189,20 +191,20 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void addsEyesReactionWhenSlashCommandRecognised() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot rerun-tests", 4242L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot rerun-tests", CommentId.NumericCommentId.of(4242L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
         assertThat(handled).isTrue();
-        verify(repoClient).addReaction("acme", "web", 4242L, "eyes");
+        verify(repoClient).addReaction("acme", "web", CommentId.NumericCommentId.of(4242L), "eyes");
     }
 
     @Test
     void doesNotReactWhenE2eDisabled() {
         when(selectionService.enabledWorkflowKeys(7L)).thenReturn(List.of("review"));
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot rerun-tests", 99L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot rerun-tests", CommentId.NumericCommentId.of(99L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -212,8 +214,8 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void doesNotReactOnUnrelatedComment() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot please review again", 100L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot please review again", CommentId.NumericCommentId.of(100L), "acme", "web");
 
         boolean handled = handler.tryHandle(bot, payload);
 
@@ -223,8 +225,8 @@ class E2eTestSlashCommandHandlerTest {
 
     @Test
     void reactionFailureDoesNotBlockDispatch() {
-        WebhookPayload payload = payloadWithCommentAndIdentity(
-                "@ai-bot rerun-tests", 7L, "acme", "web");
+        WebhookPayload payload = commentPayload(
+                "@ai-bot rerun-tests", CommentId.NumericCommentId.of(7L), "acme", "web");
         org.mockito.Mockito.doThrow(new RuntimeException("API down"))
                 .when(repoClient).addReaction(any(), any(), any(), any());
 
@@ -232,30 +234,6 @@ class E2eTestSlashCommandHandlerTest {
 
         assertThat(handled).isTrue();
         verify(orchestrator).run(eq(bot), eq(payload), eq(E2ETestWorkflow.KEY), any());
-    }
-
-    private WebhookPayload payloadWithComment(String body) {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setBody(body);
-        payload.setComment(comment);
-        return payload;
-    }
-
-    private WebhookPayload payloadWithCommentAndIdentity(String body, long commentId,
-                                                         String owner, String repo) {
-        WebhookPayload payload = new WebhookPayload();
-        WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(commentId);
-        comment.setBody(body);
-        payload.setComment(comment);
-        WebhookPayload.Repository repository = new WebhookPayload.Repository();
-        repository.setName(repo);
-        WebhookPayload.Owner ownerUser = new WebhookPayload.Owner();
-        ownerUser.setLogin(owner);
-        repository.setOwner(ownerUser);
-        payload.setRepository(repository);
-        return payload;
     }
 }
 

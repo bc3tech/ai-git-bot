@@ -1,23 +1,25 @@
 package org.remus.giteabot.issueworkflow;
 
+import org.remus.giteabot.aiusage.AiUsageService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.admin.AiIntegration;
 import org.remus.giteabot.admin.AiIntegrationConcurrencyLimiter;
-import org.remus.giteabot.admin.Bot;
 import org.remus.giteabot.admin.BotService;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.ai.AiRetryContext;
-import org.remus.giteabot.eventhook.EventHookEventType;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.eventhook.EventHookPublisher;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.notification.IssueCommentAcknowledgement;
+import org.remus.giteabot.eventhook.model.EventHookEventType;
+import org.remus.giteabot.notification.CommentAcknowledgement;
 import org.remus.giteabot.notification.WorkflowRetryNotices;
-import org.remus.giteabot.prworkflow.config.WorkflowConfiguration;
 import org.remus.giteabot.prworkflow.config.WorkflowSelectionService;
+import org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration;
+import org.remus.giteabot.repository.model.CommentId;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import static org.mockito.Mockito.mock;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -41,6 +44,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.admin.TestBots.withIntegrations;
 
 @ExtendWith(MockitoExtension.class)
 class IssueWorkflowOrchestratorTest {
@@ -49,7 +53,7 @@ class IssueWorkflowOrchestratorTest {
     @Mock private BotService botService;
     @Mock private EventHookPublisher eventHookPublisher;
     @Mock private WorkflowRetryNotices retryNotices;
-    @Mock private IssueCommentAcknowledgement commentAcknowledgement;
+    @Mock private CommentAcknowledgement commentAcknowledgement;
 
     private IssueWorkflowOrchestrator orchestrator;
     private RecordingWorkflow recording;
@@ -84,8 +88,9 @@ class IssueWorkflowOrchestratorTest {
         orchestrator = new IssueWorkflowOrchestrator(
                 new IssueWorkflowRegistry(List.of(recording)),
                 workflowSelectionService, botService, eventHookPublisher,
-                retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter());
+                retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter(mock(AiUsageService.class)));
         bot = new Bot();
+        withIntegrations(bot);
         bot.setName("test-bot");
         WorkflowConfiguration configuration = new WorkflowConfiguration();
         configuration.setId(5L);
@@ -103,7 +108,7 @@ class IssueWorkflowOrchestratorTest {
         integration.setId(3L);
         integration.setParallelWorkerLimit(1);
         bot.setAiIntegration(integration);
-        AiIntegrationConcurrencyLimiter limiter = new AiIntegrationConcurrencyLimiter();
+        AiIntegrationConcurrencyLimiter limiter = new AiIntegrationConcurrencyLimiter(mock(AiUsageService.class));
         IssueWorkflowOrchestrator limitedOrchestrator = new IssueWorkflowOrchestrator(
                 new IssueWorkflowRegistry(List.of(recording)), workflowSelectionService, botService,
                 eventHookPublisher, retryNotices, commentAcknowledgement, limiter);
@@ -153,7 +158,7 @@ class IssueWorkflowOrchestratorTest {
         issue.setTitle("Vague issue");
         payload.setIssue(issue);
         WebhookPayload.Comment comment = new WebhookPayload.Comment();
-        comment.setId(77L);
+        comment.setId(CommentId.NumericCommentId.of(77L));
         payload.setComment(comment);
         return payload;
     }
@@ -267,7 +272,7 @@ class IssueWorkflowOrchestratorTest {
         orchestrator = new IssueWorkflowOrchestrator(
                 new IssueWorkflowRegistry(List.of(failing)),
                 workflowSelectionService, botService, eventHookPublisher,
-                retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter());
+                retryNotices, commentAcknowledgement, new AiIntegrationConcurrencyLimiter(mock(AiUsageService.class)));
 
         orchestrator.runComment(bot, issuePayload());
 

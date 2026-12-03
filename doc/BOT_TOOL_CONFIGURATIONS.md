@@ -75,9 +75,9 @@ configuration. This means:
   seeds the built-in tool selections (file, context, repository) and then
   attaches every existing bot to it before adding the `NOT NULL` /
   foreign-key constraint.
-- New built-in context-gathering tools shipped in a later release are added
-  to Default by follow-up migrations (V29 seeded `ctags-signatures` /
-  `ctags-deps`, V37 seeded `pr-diff`). Validation tools added through
+- New built-in tools shipped in a later release are added to Default by
+  follow-up migrations (V29 seeded `ctags-signatures` / `ctags-deps` and V37
+  `pr-diff`, both CONTEXT). Validation tools added through
   `agent.validation.available-tools` and any other built-in tools are
   **not** added to Default automatically — an admin opts in by editing the
   configuration in **System settings → Tool configurations**.
@@ -88,8 +88,8 @@ The Default configuration is protected:
 
 - It **cannot be renamed**.
 - It **cannot be deleted**.
-- Its selection always includes all built-in tools known to the catalog at the
-  time of boot.
+- Its selection is everything the migrations shipped with that release seed —
+  it grows through new migrations, never at boot.
 
 A tool configuration referenced by at least one bot cannot be deleted either —
 the service rejects the request with a clear error and the UI surfaces it.
@@ -151,6 +151,13 @@ cannot bypass it:
    a `ToolResult` whose error message tells the model that the tool is
    disabled for this bot. MCP tools are exempt — they are governed by
    `McpToolSelectionService`.
+4. **Prompt tool-selection strategy.** Each agent stage's system prompt carries
+   a "when to reach for it" line for every tool that survives the whitelist
+   *and* belongs to that stage's role — the hint is read from the tool's own
+   definition (`ToolCatalog.usageHint`) and rendered by
+   `SystemPromptAssembler` into the stage's native protocol. A tool the bot
+   cannot call is never described, so the strategy cannot drift from the
+   selection.
 
 ### Validation tools
 
@@ -172,6 +179,16 @@ runs the script as committed — a script the current run has edited is refused,
 the agent cannot rewrite its own checker. Existing installations have to opt in to
 `execute` by hand: it is not part of the Default configuration. See
 [Coding Agent → Custom validation scripts](CODING_AGENT.md#custom-validation-scripts-execute).
+
+The list also ships **`yarn`**, separately from **`npm`**, so a bot for Yarn
+repositories can enable one and leave the other off. The tool layer detects the
+package manager of each checkout and refuses `npm` when the repository is Yarn-managed
+(`packageManager` in `package.json`, `yarn.lock`, a committed `yarnPath`) — a prompt
+instruction alone would not stop an `npm install` from writing a `package-lock.json`.
+Symmetric to that, `yarn` is refused in an npm-managed or unmarked checkout, where it
+would create a `yarn.lock`; one manager runs per checkout. `yarn` activates the
+project's pinned version through Corepack, or runs the committed `yarnPath` release. See
+[Coding Agent → Yarn projects](CODING_AGENT.md#yarn-projects-yarn).
 
 ### Backwards compatibility
 
@@ -198,15 +215,49 @@ application-level code:
    fresh installations and existing Default configurations expose every
    context-gathering tool. (V30 separately backfills `pr-diff` into custom
    configurations used by bots with the agentic-review workflow.)
+4. `execute-code` is **not** in the Default configuration — not from the migrations, and not
+   from the startup extension described below. Its sandbox
+   confines neither the filesystem nor the network. Where the deployment names a
+   sandbox pool (the shipped image does) the program runs as one of its
+   identities, one per execution, so it reads neither the service user's files nor
+   this JVM's start-time environment (`/proc/<jvm-pid>/environ`) — and, because no
+   two runs share an identity, it cannot read a concurrent run's program, answer
+   on its bridge socket or signal its process; where no pool is named it runs as
+   the service user and reads whatever that user reads
+   (`open("/absolute/path")`, `$HOME`). Either way it reaches the network
+   (`subprocess`, `os.system`, `curl`; the import guard blocks the names it knows,
+   and a program that wants out does not use them).
+   Enabling it is therefore an operator's decision, made per bot. What a program
+   may *call* is the tools the run offers it: repository reads plus the bot's
+   selected MCP tools, never a built-in write, the branch switch or a build. An
+   MCP tool is free to act outside the bot (open an issue, post a comment), and
+   such a call is not counted as a round — MCP is a mutable surface the read-only
+   round accounting cannot see. `execute-code` and the read-only catalogue
+   tools reach a PR-workflow run (readme-sync, i18n-coverage, unit-test-author,
+   e2e) the same way they reach the coding, writer and agentic-review runs:
+   only once the bot selects them in its tool configuration — a workflow run
+   restores neither a `rg` an operator removed nor an `execute-code` it never
+   opted into. The deployment still decides whether a sandbox exists at all.
+   Network isolation, on top of the uid separation, is what would make a
+   different default defensible.
 
-After migration completes the application performs **no** further auto-seeding
-of tool configurations. Built-in or validation tools added in future releases
-must be enabled manually by an admin via **System settings → Tool
-configurations**.
+Once the migrations have run, `DefaultToolSetInitializer` extends the Default row on every
+start: it adds each built-in tool the running build ships that the row does not select yet, so
+a bot that references Default gains a newly shipped tool on upgrade instead of silently losing
+it. `execute-code`, `download-file` and `upload-file` are the exceptions
+(`BotToolConfigurationService.OPT_IN_TOOLS`) — the Default row cannot be edited afterwards, so a
+tool that landed in it would be permanent and opt-out for every bot that never attached a
+configuration of its own. A bot gets code execution or network file transfer only from a
+configuration that selects it; the transfer tools additionally need their global allowlists (see
+[Binary Assets](FILE_TRANSFER.md)).
+
+Tool configurations an admin creates are never touched by this: a tool removed there stays
+removed, and a narrower configuration stays narrow.
 
 There is nothing for operators to do on upgrade — existing bots continue to
-expose all built-in tools (because they reference Default), and admins can
-later create narrower configurations and reassign individual bots.
+expose all built-in tools (because they reference Default), `execute-code`
+except, and admins can later create narrower configurations and reassign
+individual bots.
 
 ## Component view
 
@@ -236,4 +287,5 @@ flowchart LR
 - [MCP Server Handling](MCP_SERVER_HANDLING.md)
 - [Agent Documentation](AGENT.md)
 - [Tool Calling](TOOL_CALLING.md)
+- [Binary Assets](FILE_TRANSFER.md)
 

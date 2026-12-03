@@ -9,15 +9,16 @@ import org.remus.giteabot.agent.loop.StepDecision;
 import org.remus.giteabot.agent.loop.ToolingMode;
 import org.remus.giteabot.agent.model.ImplementationPlan;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
-import org.remus.giteabot.agent.shared.McpTools;
 import org.remus.giteabot.agent.shared.ToolFailures;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
-import org.remus.giteabot.agent.tools.ToolCallContext;
+import org.remus.giteabot.agent.tools.ToolArguments;
+import org.remus.giteabot.agent.tools.model.ToolCallContext;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.agent.tools.model.ToolRole;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -33,7 +34,7 @@ import java.util.UUID;
 /**
  * {@link AgentStrategy} for the issue-triage agent: the model may gather
  * repository and issue context with the read-only tool surface
- * ({@link ToolCatalog.Role#WRITER} descriptors executed through
+ * ({@link ToolRole#WRITER} descriptors executed through
  * {@link AgentToolRouter.Mode#WRITER}, which never reaches a file-mutation,
  * validation/build or git-write tool) and finishes by emitting exactly one
  * routing decision.
@@ -121,7 +122,7 @@ public final class TriageAgentStrategy implements AgentStrategy {
     @Override
     public List<ToolDescriptor> toolDescriptors() {
         List<ToolDescriptor> descriptors = new ArrayList<>(
-                catalog.nativeDescriptors(ToolCatalog.Role.WRITER, mcpToolCatalog, allowedBuiltinTools));
+                catalog.nativeDescriptors(ToolRole.WRITER, mcpToolCatalog, allowedBuiltinTools));
         descriptors.add(assignIssueDescriptor());
         return List.copyOf(descriptors);
     }
@@ -200,7 +201,7 @@ public final class TriageAgentStrategy implements AgentStrategy {
             log.debug("Triage agent (legacy) gathering context for issue #{} (round {}/{})",
                     ctx.issueNumber(), contextRounds, maxContextRounds);
             BranchSwitcher.Result branchSwitch = branchSwitcher.apply(
-                    ctx.workspaceDir(), ctx.baseBranch(), contextRequests, ctx.issueNumber());
+                    ctx.workspace(), ctx.baseBranch(), contextRequests, ctx.issueNumber());
             if (branchSwitch.selectedBranch() != null
                     && !branchSwitch.selectedBranch().equals(ctx.baseBranch())) {
                 ctx.setBaseBranch(branchSwitch.selectedBranch());
@@ -268,7 +269,7 @@ public final class TriageAgentStrategy implements AgentStrategy {
         for (ImplementationPlan.ToolRequest request : requests) {
             results.add(toolRouter.execute(AgentToolRouter.Mode.WRITER,
                     new ToolCallContext(ctx.owner(), ctx.repo(), ctx.issueNumber(),
-                            ctx.workspaceDir(), request)));
+                            ctx.workspace(), request)));
         }
         return results;
     }
@@ -336,37 +337,13 @@ public final class TriageAgentStrategy implements AgentStrategy {
         return sb.toString();
     }
 
-    /**
-     * Converts a native {@link ToolCall} into the positional-args
-     * {@link ImplementationPlan.ToolRequest} that {@link AgentToolRouter}
-     * expects. Only the read-only WRITER tool schemas are relevant here.
-     */
+    /** See {@link ToolArguments}: the mapping is shared, never copied per agent. */
     private ImplementationPlan.ToolRequest toRequest(ToolCall call) {
-        List<String> args = new ArrayList<>();
-        JsonNode root = call.args();
-        if (root != null && root.isObject()) {
-            if (McpTools.looksLikeMcpTool(call.name())) {
-                // MCP: pass the whole arguments object through as a single JSON blob.
-                args.add(root.toString());
-            } else {
-                JsonNode varargs = root.get("args");
-                if (varargs != null && varargs.isArray()) {
-                    varargs.forEach(node -> args.add(asString(node)));
-                } else {
-                    addIfPresent(root, "path", args);
-                    addIfPresent(root, "branch", args);
-                    addIfPresent(root, "startLine", args);
-                    addIfPresent(root, "endLine", args);
-                    if (args.isEmpty() && !root.isEmpty()) {
-                        args.add(root.toString());
-                    }
-                }
-            }
-        }
         return ImplementationPlan.ToolRequest.builder()
                 .id(call.id() == null || call.id().isBlank() ? UUID.randomUUID().toString() : call.id())
                 .tool(call.name())
-                .args(args)
+                .args(ToolArguments.toPositional(call.name(), call.args(),
+                        catalog.schemaOf(call.name()).orElse(null)))
                 .build();
     }
 
@@ -421,16 +398,5 @@ public final class TriageAgentStrategy implements AgentStrategy {
         }
         JsonNode value = node.get(field);
         return value != null && value.isString() ? value.asString() : null;
-    }
-
-    private static void addIfPresent(JsonNode root, String field, List<String> out) {
-        JsonNode v = root.get(field);
-        if (v != null && !v.isMissingNode() && !v.isNull()) {
-            out.add(asString(v));
-        }
-    }
-
-    private static String asString(JsonNode node) {
-        return node.isString() ? node.asString() : node.toString();
     }
 }

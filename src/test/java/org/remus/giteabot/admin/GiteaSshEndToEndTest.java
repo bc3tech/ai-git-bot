@@ -1,18 +1,20 @@
 package org.remus.giteabot.admin;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.admin.entity.GitIntegration;
 import org.remus.giteabot.agent.validation.WorkspaceService;
-import org.remus.giteabot.gitea.GiteaApiClient;
-import org.remus.giteabot.repository.GitTransport;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.repository.RepositoryType;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.gitea.GiteaApiClient;
+import org.remus.giteabot.repository.model.GitTransport;
+import org.remus.giteabot.repository.model.RepositoryType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -49,14 +51,14 @@ class GiteaSshEndToEndTest {
 
     @Autowired private GitIntegrationService gitIntegrationService;
     @Autowired private GiteaSshSetupService setupService;
-    @Autowired private GiteaClientFactory giteaClientFactory;
+    @Autowired private RepositoryPlatformFactory repositoryPlatformFactory;
     @Autowired private WorkspaceService workspaceService;
 
     @Test
     void managedSshSetupCloneAndCleanupEndToEnd() throws Exception {
         String baseUrl = env("GITEA_E2E_URL");
         String token = env("GITEA_E2E_TOKEN");
-        String owner = api(baseUrl, token, "GET", "/api/v1/user", null).get("login").asText();
+        String owner = api(baseUrl, token, "GET", "/api/v1/user", null).get("login").asString();
         String repo = "ssh-e2e-" + UUID.randomUUID().toString().substring(0, 8);
         api(baseUrl, token, "POST", "/api/v1/user/repos",
                 "{\"name\":\"" + repo + "\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":true}");
@@ -79,19 +81,20 @@ class GiteaSshEndToEndTest {
             assertNotNull(configured.getSshRemoteKeyId());
             assertNotNull(configured.getSshRemoteKeyTitle());
 
-            RepositoryApiClient client = giteaClientFactory.getApiClient(configured);
+            RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(configured);
+            RepositoryApiClient client = platform.getClient();
             assertInstanceOf(GiteaApiClient.class, client);
             GiteaApiClient gitea = (GiteaApiClient) client;
             assertTrue(gitea.getSshKeyIdsByTitle(configured.getSshRemoteKeyTitle())
                     .contains(configured.getSshRemoteKeyId()), "managed key visible via Gitea API");
 
-            WorkspaceResult ws = workspaceService.prepareWorkspace(client, owner, repo, "main", null);
+            WorkspaceResult ws = workspaceService.prepareWorkspace(platform, owner, repo, "main", null);
             assertTrue(ws.success(), "SSH clone via bot workspace: " + ws.error());
             try {
-                assertTrue(Files.exists(ws.workspacePath().resolve("README.md")),
+                assertTrue(Files.exists(ws.workspace().path().resolve("README.md")),
                         "expected auto_init README in SSH clone");
             } finally {
-                workspaceService.cleanupWorkspace(ws.workspacePath());
+                ws.workspace().close();
             }
 
             GitIntegration pending = gitIntegrationService.prepareManagedSshKeyRemoval(

@@ -3,21 +3,26 @@ package org.remus.giteabot.agent.writerimpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.remus.giteabot.agent.loop.AgentRunContext;
 import org.remus.giteabot.agent.loop.LoopOutcome;
 import org.remus.giteabot.agent.loop.StepDecision;
 import org.remus.giteabot.agent.loop.ToolingMode;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
+import org.remus.giteabot.agent.session.entity.AgentSession;
+import org.remus.giteabot.agent.shared.AgentJackson;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
+import org.remus.giteabot.agent.tools.model.ToolCallContext;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
+import org.remus.giteabot.agent.validation.Workspace;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.repository.RepositoryApiClient;
 
@@ -64,7 +69,8 @@ class WriterAgentStrategyTest {
     void setUp() {
         AgentSession session = new AgentSession("o", "r", ISSUE_NUMBER, "title");
         session.setId(1L);
-        ctx = new AgentRunContext(session, "o", "r", ISSUE_NUMBER, Path.of("/tmp/ws"), "main");
+        ctx = AgentRunContext.forIssue(session, "o", "r", ISSUE_NUMBER,
+                Workspace.unmanaged(Path.of("/tmp/ws")), "main");
         ctx.setToolingMode(ToolingMode.NATIVE);
         strategy = new WriterAgentStrategy("sys", new WriterPromptBuilder(), new WriterResponseParser(),
                 sessionService, repositoryClient, branchSwitcher, toolRouter, mcpToolCatalog,
@@ -86,6 +92,31 @@ class WriterAgentStrategyTest {
         assertThat(continued.results().getFirst().toolCallId()).isEqualTo("call_1");
         assertThat(continued.results().getFirst().resultText()).contains("file body");
         verify(toolRouter).execute(eq(AgentToolRouter.Mode.WRITER), any());
+    }
+
+    /**
+     * The writer used to carry its own copy of the JSON-to-positional mapping, and that copy never
+     * learned about {@code execute-code}'s {@code code} property: the program handed to the sandbox
+     * was the argument object, which Python accepts as a dict literal — printed nothing, exited 0.
+     * The mapping is shared now; this pins that the writer actually uses it.
+     */
+    @Test
+    void aProgramReachesTheSandboxNotItsArgumentObject() {
+        WriterAgentStrategy withRealCatalog = new WriterAgentStrategy("sys", new WriterPromptBuilder(),
+                new WriterResponseParser(), sessionService, repositoryClient, branchSwitcher, toolRouter,
+                mcpToolCatalog, new ToolCatalog(new AgentConfigProperties()), Set.of(), MAX_TOOL_ROUNDS);
+        when(branchSwitcher.apply(any(), anyString(), anyList(), any()))
+                .thenAnswer(inv -> new BranchSwitcher.Result("main", "main", inv.getArgument(2)));
+        when(toolRouter.execute(eq(AgentToolRouter.Mode.WRITER), any()))
+                .thenReturn(new ToolResult(true, 0, "CHARS 11\nLINES 1\n", ""));
+
+        withRealCatalog.step(ctx, turn("running a program", new ToolCall("call_1", "execute-code",
+                AgentJackson.mapper().createObjectNode().put("code", "print('CHARS', 11)"))),
+                MAX_TOOL_ROUNDS);
+
+        ArgumentCaptor<ToolCallContext> executed = ArgumentCaptor.forClass(ToolCallContext.class);
+        verify(toolRouter).execute(eq(AgentToolRouter.Mode.WRITER), executed.capture());
+        assertThat(executed.getValue().args()).containsExactly("print('CHARS', 11)");
     }
 
     @Test
@@ -159,6 +190,35 @@ class WriterAgentStrategyTest {
         assertFinished(decision);
         verify(repositoryClient).createIssue(eq("o"), eq("r"), contains("Issue"), contains("Revised body"));
         verify(sessionService).setGeneratedIssueNumber(ctx.session(), 42L);
+    }
+
+    @Test
+    void finalAnswerOnAWriterCreatedIssue_doesNotStackTheTitlePrefix() {
+        ctx.session().setIssueTitle("AI Created Issue: AI Created Issue: build system");
+        when(repositoryClient.createIssue(eq("o"), eq("r"), anyString(), anyString())).thenReturn(42L);
+
+        strategy.step(ctx, ChatTurn.text(finalAnswer()), 1);
+
+        verify(repositoryClient).createIssue(eq("o"), eq("r"), eq("AI Created Issue: build system"),
+                contains("Revised body"));
+    }
+
+    @Test
+    void createdIssueTitle_addsThePrefixExactlyOnce() {
+        assertThat(WriterAgentStrategy.createdIssueTitle("X")).isEqualTo("AI Created Issue: X");
+        assertThat(WriterAgentStrategy.createdIssueTitle("AI Created Issue: X")).isEqualTo("AI Created Issue: X");
+        assertThat(WriterAgentStrategy.createdIssueTitle("AI Created Issue: AI Created Issue: X"))
+                .isEqualTo("AI Created Issue: X");
+    }
+
+    @Test
+    void createdIssueTitle_stripsPrefixesCaseInsensitivelyAndToleratesWhitespace() {
+        assertThat(WriterAgentStrategy.createdIssueTitle("  ai created issue:X")).isEqualTo("AI Created Issue: X");
+        assertThat(WriterAgentStrategy.createdIssueTitle("AI  Created Issue :  AI CREATED ISSUE:   X"))
+                .isEqualTo("AI Created Issue: X");
+        // Only leading prefixes are removed; the phrase inside the title is kept.
+        assertThat(WriterAgentStrategy.createdIssueTitle("Explain AI Created Issue: prefix"))
+                .isEqualTo("AI Created Issue: Explain AI Created Issue: prefix");
     }
 
     @Test

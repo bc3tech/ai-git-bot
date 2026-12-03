@@ -2,10 +2,12 @@ package org.remus.giteabot.ai.openai;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.admin.AiIntegration;
+import org.remus.giteabot.admin.entity.AiIntegration;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.ai.AiProviderMetadata;
-import org.remus.giteabot.ai.ModelFlavor;
+import org.remus.giteabot.ai.model.AiProviderType;
+import org.remus.giteabot.ai.model.ModelFlavor;
+import org.remus.giteabot.config.OpenAiProperties;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -21,18 +23,21 @@ import java.util.Locale;
 @RequiredArgsConstructor
 public class OpenAiProviderMetadata implements AiProviderMetadata {
 
-    public static final String PROVIDER_TYPE = "openai";
+    public static final AiProviderType PROVIDER_TYPE = AiProviderType.OPENAI;
     public static final String DEFAULT_API_URL = "https://api.openai.com";
     public static final List<String> SUGGESTED_MODELS = List.of(
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna"
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna"
     );
 
     private final ObjectProvider<RestClient.Builder> restClientBuilder;
+    /** Provider-scoped request settings; {@code chat_template_kwargs} lives there. */
+    private final OpenAiProperties openAiProperties;
 
     @Override
-    public String getProviderType() {
+    public AiProviderType getProviderType() {
         return PROVIDER_TYPE;
     }
 
@@ -79,7 +84,7 @@ public class OpenAiProviderMetadata implements AiProviderMetadata {
                 : rawFlavor.trim().toLowerCase(Locale.ROOT);
         OpenAiFlavor flavor = OpenAiFlavor.fromId(storedFlavor);
         // A blank or unknown value degrades to 'standard' silently; only a
-        // non-blank value that we do not recognise is worth flagging.
+        // non-blank value that we do not recognize is worth flagging.
         if (storedFlavor != null && !OpenAiFlavor.STANDARD.getId().equals(storedFlavor)
                 && flavor == OpenAiFlavor.STANDARD) {
             log.warn("Unknown model flavor '{}' for OpenAI integration '{}'; using 'standard'",
@@ -90,7 +95,8 @@ public class OpenAiProviderMetadata implements AiProviderMetadata {
                 integration.getModel(),
                 integration.getMaxTokens(),
                 !integration.isUseLegacyToolCalling(),
-                flavor
+                flavor,
+                openAiProperties.getParsedChatTemplateKwargs()
         );
     }
 }

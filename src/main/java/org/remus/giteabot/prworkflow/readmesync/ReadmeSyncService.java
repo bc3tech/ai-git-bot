@@ -1,17 +1,22 @@
 package org.remus.giteabot.prworkflow.readmesync;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.agent.shared.BranchRefs;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.PrPayloadHydrator;
 import org.remus.giteabot.prworkflow.WorkflowCancelledException;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.WorkflowToolSurface;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
+import org.remus.giteabot.util.GlobSet;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -41,7 +46,6 @@ import java.util.stream.Stream;
  * promotion is driven off the live workspace diff.</p>
  */
 @Slf4j
-@RequiredArgsConstructor
 public class ReadmeSyncService {
 
     static final int MAX_DIFF_CHARS_FOR_CONTEXT = 60_000;
@@ -49,18 +53,33 @@ public class ReadmeSyncService {
     static final int MAX_DOC_FILES_IN_CONTEXT = 40;
     static final int MAX_SINGLE_DOC_CHARS = 20_000;
 
-    private static final String GIT_AUTHOR_NAME = "AI Agent";
-    private static final String GIT_AUTHOR_EMAIL = "ai-agent@bot.local";
-
+    private final RepositoryPlatform repositoryPlatform;
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final SystemPrompt systemPrompt;
     private final WorkspaceService workspaceService;
     private final ReadmeSyncAgent agent;
+    /** Builds the run's tool surface (own tools + the bot's selected read-only catalogue tools). */
+    private final WorkflowToolSurfaceFactory surfaceFactory;
+
+    public ReadmeSyncService(RepositoryPlatform repositoryPlatform,
+                             AiClient aiClient,
+                             SystemPrompt systemPrompt,
+                             WorkspaceService workspaceService,
+                             ReadmeSyncAgent agent,
+                             WorkflowToolSurfaceFactory surfaceFactory) {
+        this.repositoryPlatform = repositoryPlatform;
+        this.repositoryClient = repositoryPlatform.getClient();
+        this.aiClient = aiClient;
+        this.systemPrompt = systemPrompt;
+        this.workspaceService = workspaceService;
+        this.agent = agent;
+        this.surfaceFactory = surfaceFactory;
+    }
 
     /** Inputs resolved from the workflow params by {@link ReadmeSyncWorkflow}. */
     public record Request(PrWorkflowContext context,
-                          List<String> includePatterns,
+                          GlobSet includeGlobs,
                           int maxToolRounds,
                           SuiteLifecycleMode lifecycleMode,
                           String userGuidance) {
@@ -80,11 +99,11 @@ public class ReadmeSyncService {
         WebhookPayload payload = context.payload();
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
-        long prNumber = resolvePrNumber(payload);
+        long prNumber = PrPayloadHydrator.resolvePrNumberOrZero(payload);
         String prTitle = payload.getPullRequest() == null ? null : payload.getPullRequest().getTitle();
         String prBody = payload.getPullRequest() == null ? null : payload.getPullRequest().getBody();
 
-        if (request.includePatterns().isEmpty()) {
+        if (request.includeGlobs().isEmpty()) {
             postComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderSkipped(prNumber,
                     "no documentation include patterns are configured — nothing is in scope."));
             return Result.skipped("No include patterns configured");
@@ -97,7 +116,7 @@ public class ReadmeSyncService {
             return Result.skipped("No diff");
         }
 
-        String headBranch = resolveHeadBranch(payload, owner, repo, prNumber);
+        String headBranch = PrPayloadHydrator.resolveHeadBranch(repositoryClient, payload, owner, repo, prNumber);
         if (headBranch == null) {
             // Never fall back to the default branch: this workflow clones the head
             // branch and (in commit/offer modes) pushes to it. Cloning/committing the
@@ -110,7 +129,6 @@ public class ReadmeSyncService {
             return Result.skipped("Unresolved PR head branch");
         }
 
-        Path workspace = null;
         String generatedDiff = null;
         try {
             if (request.lifecycleMode() == SuiteLifecycleMode.OFFER_AS_PR
@@ -122,64 +140,67 @@ public class ReadmeSyncService {
             }
             context.requireActive("before preparing readme-sync workspace");
             WorkspaceResult ws = request.lifecycleMode() == SuiteLifecycleMode.COMMIT_TO_PR
-                    ? workspaceService.prepareWritablePullRequestWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber)
+                    ? workspaceService.preparePullRequestWorkspace(
+                            repositoryPlatform, owner, repo, headBranch, prNumber,
+                            PullRequestWorkspaceMode.PUSH_BACK)
                     : workspaceService.prepareWorkspace(
-                            repositoryClient, owner, repo, headBranch, prNumber);
+                            repositoryPlatform, owner, repo, headBranch, prNumber);
             if (!ws.success()) {
                 postComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderFailed(prNumber,
                         "failed to prepare workspace: " + ws.error()));
                 return Result.failed("Workspace preparation failed");
             }
-            workspace = ws.workspacePath();
+            try (Workspace workspace = ws.workspace()) {
+                postComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderStarting(
+                        prNumber, request.includeGlobs().patterns(), request.lifecycleMode()));
+                context.appendStep("readme-sync-start",
+                        "Checking documentation drift (patterns=" + request.includeGlobs()
+                                + ", lifecycle=" + request.lifecycleMode().key() + ")");
 
-            postComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderStarting(
-                    prNumber, request.includePatterns(), request.lifecycleMode()));
-            context.appendStep("readme-sync-start",
-                    "Checking documentation drift (patterns=" + request.includePatterns()
-                            + ", lifecycle=" + request.lifecycleMode().key() + ")");
+                ReadmeSyncToolContext toolContext = new ReadmeSyncToolContext(workspace.path(), request.includeGlobs());
+                WorkflowToolSurface surface = surfaceFactory.create(request.context().bot(), repositoryClient,
+                        ReadmeSyncAgent.WORKFLOW_TOOLS, owner, repo, prNumber, workspace);
+                String kickoff = buildKickoffMessage(workspace.path(), request, prTitle, prBody, diff);
 
-            ReadmeSyncToolContext toolContext = new ReadmeSyncToolContext(workspace, request.includePatterns());
-            String kickoff = buildKickoffMessage(workspace, request, prTitle, prBody, diff);
+                context.requireActive("before running readme-sync agent");
+                ReadmeSyncAgent.Result authored = agent.write(
+                        aiClient, surface, toolContext, kickoff, systemPrompt, request.maxToolRounds());
 
-            context.requireActive("before running readme-sync agent");
-            ReadmeSyncAgent.Result authored = agent.write(
-                    aiClient, toolContext, kickoff, systemPrompt, request.maxToolRounds());
+                if (!toolContext.touchedAnything()) {
+                    postReviewComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderCompletion(
+                            prNumber, toolContext, false, null, authored.finalAssistantText()));
+                    context.appendStep("readme-sync-agent", "No documentation changes needed");
+                    return Result.success("No documentation changes needed");
+                }
+                context.appendStep("readme-sync-agent",
+                        "Applied " + toolContext.changeCount() + " documentation change(s)");
 
-            if (!toolContext.touchedAnything()) {
-                postReviewComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderCompletion(
-                        prNumber, toolContext, false, null, authored.finalAssistantText()));
-                context.appendStep("readme-sync-agent", "No documentation changes needed");
-                return Result.success("No documentation changes needed");
+                // Pre-commit guard (defence-in-depth behind the write-time guard):
+                // re-verify every changed file is inside the configured documentation
+                // scope. If anything else was touched we must not push it.
+                List<String> offending = workspace.listChangedFiles().stream()
+                        .filter(p -> !DocPathGuard.isAllowedDocPath(request.includeGlobs(), p))
+                        .toList();
+                if (!offending.isEmpty()) {
+                    log.warn("Aborting readme-sync commit for PR #{}: changed files outside documentation "
+                            + "scope {}: {}", prNumber, request.includeGlobs(), offending);
+                    postReviewComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderFailed(prNumber,
+                            "the agent touched files outside the configured documentation scope "
+                                    + "(" + offending + ") — no changes were committed."));
+                    context.appendStep("readme-sync-commit", "Aborted — out-of-scope files: " + offending);
+                    return Result.failed("Out-of-scope files changed");
+                }
+
+                if (request.lifecycleMode() != SuiteLifecycleMode.EPHEMERAL) {
+                    generatedDiff = workspace.stagedDiff();
+                }
+                Result result = applyLifecycle(context, owner, repo, prNumber, headBranch, workspace, request, toolContext);
+                if (result.status() == Result.Status.FAILED) {
+                    postComment(owner, repo, prNumber,
+                            ReadmeSyncSummaryRenderer.renderFailed(prNumber, result.summary(), generatedDiff));
+                }
+                return result;
             }
-            context.appendStep("readme-sync-agent",
-                    "Applied " + toolContext.changeCount() + " documentation change(s)");
-
-            // Pre-commit guard (defence-in-depth behind the write-time guard):
-            // re-verify every changed file is inside the configured documentation
-            // scope. If anything else was touched we must not push it.
-            List<String> offending = workspaceService.listChangedFiles(workspace).stream()
-                    .filter(p -> !DocPathGuard.isAllowedDocPath(request.includePatterns(), p))
-                    .toList();
-            if (!offending.isEmpty()) {
-                log.warn("Aborting readme-sync commit for PR #{}: changed files outside documentation "
-                        + "scope {}: {}", prNumber, request.includePatterns(), offending);
-                postReviewComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderFailed(prNumber,
-                        "the agent touched files outside the configured documentation scope "
-                                + "(" + offending + ") — no changes were committed."));
-                context.appendStep("readme-sync-commit", "Aborted — out-of-scope files: " + offending);
-                return Result.failed("Out-of-scope files changed");
-            }
-
-            if (request.lifecycleMode() != SuiteLifecycleMode.EPHEMERAL) {
-                generatedDiff = workspaceService.stagedDiff(workspace);
-            }
-            Result result = applyLifecycle(context, owner, repo, prNumber, headBranch, workspace, request, toolContext);
-            if (result.status() == Result.Status.FAILED) {
-                postComment(owner, repo, prNumber,
-                        ReadmeSyncSummaryRenderer.renderFailed(prNumber, result.summary(), generatedDiff));
-            }
-            return result;
         } catch (WorkflowCancelledException e) {
             if (generatedDiff != null) {
                 postComment(owner, repo, prNumber,
@@ -192,15 +213,11 @@ public class ReadmeSyncService {
             postComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderFailed(prNumber,
                     "unexpected error: " + e.getMessage(), generatedDiff));
             return Result.failed(e.getMessage());
-        } finally {
-            if (workspace != null) {
-                workspaceService.cleanupWorkspace(workspace);
-            }
         }
     }
 
     private Result applyLifecycle(PrWorkflowContext context, String owner, String repo, long prNumber,
-                                  String headBranch, Path workspace, Request request,
+                                  String headBranch, Workspace workspace, Request request,
                                   ReadmeSyncToolContext toolContext) {
         SuiteLifecycleMode mode = request.lifecycleMode();
 
@@ -225,9 +242,8 @@ public class ReadmeSyncService {
 
         if (mode == SuiteLifecycleMode.OFFER_AS_PR) {
             String workBranch = "ai-docs/pr-" + prNumber + "-" + System.currentTimeMillis();
-            boolean pushed = workspaceService.commitAndPush(workspace, workBranch,
-                    "docs: sync documentation for PR #" + prNumber,
-                    GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, true, beforeWrite);
+            boolean pushed = workspace.commitAndPush(workBranch,
+                    "docs: sync documentation for PR #" + prNumber, true, beforeWrite);
             if (!pushed) {
                 context.appendStep("readme-sync-commit", "commit/push failed for branch " + workBranch);
                 return Result.failed("git commit/push failed");
@@ -256,9 +272,8 @@ public class ReadmeSyncService {
         }
 
         // COMMIT_TO_PR (default): commit straight onto the PR head branch.
-        boolean committed = workspaceService.commitAndPush(workspace, headBranch,
-                "docs: sync documentation for PR #" + prNumber,
-                GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, false, beforeWrite);
+        boolean committed = workspace.commitAndPush(headBranch,
+                "docs: sync documentation for PR #" + prNumber, false, beforeWrite);
         if (committed) {
             postReviewComment(owner, repo, prNumber, ReadmeSyncSummaryRenderer.renderCompletion(
                     prNumber, toolContext, true, "and committed to `" + headBranch + "`", null));
@@ -290,15 +305,15 @@ public class ReadmeSyncService {
         }
         sb.append("\nUnified diff:\n```diff\n").append(truncatedDiff).append("\n```\n\n");
 
-        appendInScopeDocs(sb, workspace, request.includePatterns());
+        appendInScopeDocs(sb, workspace, request.includeGlobs());
 
         sb.append("\nApply the necessary documentation changes now via `doc-write` / `doc-delete`. "
                 + "When finished (or if no change is needed), reply with a final `DONE` line.");
         return sb.toString();
     }
 
-    private void appendInScopeDocs(StringBuilder sb, Path workspace, List<String> includePatterns) {
-        List<String> docs = findInScopeDocs(workspace, includePatterns);
+    private void appendInScopeDocs(StringBuilder sb, Path workspace, GlobSet includeGlobs) {
+        List<String> docs = findInScopeDocs(workspace, includeGlobs);
         if (docs.isEmpty()) {
             sb.append("There are currently no documentation files in scope. You may create new ones "
                     + "matching the configured patterns if the change warrants documentation.\n");
@@ -332,7 +347,7 @@ public class ReadmeSyncService {
      * existing file that is in the configured documentation scope (Markdown +
      * matches an include pattern), skipping the {@code .git} directory.
      */
-    List<String> findInScopeDocs(Path workspace, List<String> includePatterns) {
+    List<String> findInScopeDocs(Path workspace, GlobSet includeGlobs) {
         List<String> result = new ArrayList<>();
         if (workspace == null) {
             return result;
@@ -346,7 +361,7 @@ public class ReadmeSyncService {
                         if (rel.startsWith(".git/") || rel.equals(".git")) {
                             return;
                         }
-                        if (DocPathGuard.isAllowedDocPath(includePatterns, rel)) {
+                        if (DocPathGuard.isAllowedDocPath(includeGlobs, rel)) {
                             result.add(rel);
                         }
                     });
@@ -355,53 +370,6 @@ public class ReadmeSyncService {
         }
         result.sort(String::compareTo);
         return result;
-    }
-
-    /**
-     * Resolves the PR head branch to clone/commit against. Prefers the webhook
-     * payload; when the head ref is missing (notably {@code issue_comment}-style
-     * events that carry no {@code pull_request.head} block) it authoritatively
-     * re-fetches it from the provider API. Returns {@code null} when the head
-     * branch cannot be determined — callers MUST skip rather than substitute the
-     * repository default branch, because this workflow writes and pushes to the
-     * resolved branch.
-     */
-    private String resolveHeadBranch(WebhookPayload payload, String owner, String repo, long prNumber) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getHead() != null
-                && payload.getPullRequest().getHead().getRef() != null
-                && !payload.getPullRequest().getHead().getRef().isBlank()) {
-            return BranchRefs.normalize(payload.getPullRequest().getHead().getRef());
-        }
-        return fetchHeadBranchFromApi(owner, repo, prNumber);
-    }
-
-    @SuppressWarnings("unchecked")
-    private String fetchHeadBranchFromApi(String owner, String repo, long prNumber) {
-        if (prNumber <= 0) {
-            return null;
-        }
-        try {
-            java.util.Map<String, Object> pr = repositoryClient.getPullRequestDetails(owner, repo, prNumber);
-            if (pr != null && pr.get("head") instanceof java.util.Map<?, ?> head
-                    && ((java.util.Map<String, Object>) head).get("ref") instanceof String ref
-                    && !ref.isBlank()) {
-                return BranchRefs.normalize(ref);
-            }
-        } catch (RuntimeException e) {
-            log.debug("readme-sync: getPullRequestDetails failed for {}/{}#{}: {}",
-                    owner, repo, prNumber, e.getMessage());
-        }
-        return null;
-    }
-
-    private long resolvePrNumber(WebhookPayload payload) {
-        if (payload.getPullRequest() != null && payload.getPullRequest().getNumber() != null) {
-            return payload.getPullRequest().getNumber();
-        }
-        if (payload.getIssue() != null && payload.getIssue().getNumber() != null) {
-            return payload.getIssue().getNumber();
-        }
-        return payload.getNumber() == null ? 0L : payload.getNumber();
     }
 
     private void postComment(String owner, String repo, long prNumber, String body) {

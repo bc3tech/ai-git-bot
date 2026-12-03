@@ -1,12 +1,15 @@
 package org.remus.giteabot.admin;
 
 import lombok.RequiredArgsConstructor;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.agent.AgentCollaborators;
 import org.remus.giteabot.agent.IssueImplementationContext;
 import org.remus.giteabot.agent.IssueImplementationService;
+import org.remus.giteabot.agent.codeexecution.PythonExecutionService;
 import org.remus.giteabot.agent.session.AgentSessionService;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
 import org.remus.giteabot.agent.validation.WorkspaceService;
 import org.remus.giteabot.agent.writerimpl.WriterAgentService;
 import org.remus.giteabot.ai.AiClient;
@@ -14,10 +17,12 @@ import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.config.PromptService;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
-import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
 import org.springframework.stereotype.Component;
+
+import java.util.Set;
 
 /**
  * Creates the per-bot agent services ({@link IssueImplementationService} and
@@ -36,7 +41,7 @@ import org.springframework.stereotype.Component;
 public class AgentServiceFactory {
 
     private final AiClientFactory aiClientFactory;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final PromptService promptService;
     private final AgentConfigProperties agentConfig;
     private final AgentSessionService agentSessionService;
@@ -46,20 +51,21 @@ public class AgentServiceFactory {
     private final McpOrchestrationService mcpOrchestrationService;
     private final McpToolSelectionService mcpToolSelectionService;
     private final BotToolSelectionService botToolSelectionService;
+    private final PythonExecutionService pythonExecution;
+    private final BotService botService;
 
     /**
      * Creates a per-bot {@link IssueImplementationService} using the bot's AI and Git integrations.
      */
     public IssueImplementationService createIssueImplementationService(Bot bot) {
         AiClient aiClient = getAiClient(bot);
-        RepositoryApiClient repoClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
+        RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
         McpToolCatalog mcpToolCatalog = discoverMcpToolCatalog(bot);
         requireSystemPrompt(bot);
         IssueImplementationContext context = new IssueImplementationContext(
-                repoClient,
+                platform,
                 aiClient,
                 bot.getSystemPrompt().getIssueAgentSystemPrompt(),
-                bot.getUsername(),
                 mcpOrchestrationService,
                 bot.getMcpConfiguration(),
                 mcpToolCatalog,
@@ -70,7 +76,7 @@ public class AgentServiceFactory {
 
     private AgentCollaborators collaborators() {
         return new AgentCollaborators(promptService, agentConfig, agentSessionService,
-                toolExecutionService, toolCatalog, workspaceService);
+                toolExecutionService, toolCatalog, workspaceService, pythonExecution);
     }
 
     /**
@@ -78,15 +84,17 @@ public class AgentServiceFactory {
      */
     public WriterAgentService createWriterAgentService(Bot bot) {
         AiClient aiClient = getAiClient(bot);
-        RepositoryApiClient repoClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
+        RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
         McpToolCatalog mcpToolCatalog = discoverMcpToolCatalog(bot);
         requireSystemPrompt(bot);
-        return new WriterAgentService(repoClient, aiClient, promptService, agentConfig,
+        Set<String> allowedUsernames = botService.getAllowedUsernames(bot);
+        return new WriterAgentService(platform, aiClient, promptService, agentConfig,
                 agentSessionService, toolExecutionService, toolCatalog, workspaceService,
-                bot.getSystemPrompt().getWriterAgentSystemPrompt(), bot.getUsername(),
+                bot.getSystemPrompt().getWriterAgentSystemPrompt(),
                 mcpOrchestrationService, bot.getMcpConfiguration(), mcpToolCatalog,
                 botToolSelectionService.allowedBuiltinTools(bot.getToolConfiguration()),
-                getContextWindowTokens(bot));
+                getContextWindowTokens(bot), pythonExecution,
+                username -> botService.isUsernameInSet(allowedUsernames, username));
     }
 
     private McpToolCatalog discoverMcpToolCatalog(Bot bot) {

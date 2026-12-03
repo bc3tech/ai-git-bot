@@ -11,18 +11,19 @@ import org.remus.giteabot.agent.session.AgentSessionService;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.shared.McpTools;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
-import org.remus.giteabot.agent.tools.ToolCallContext;
+import org.remus.giteabot.agent.tools.ToolArguments;
+import org.remus.giteabot.agent.tools.model.ToolCallContext;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolResult;
-import org.remus.giteabot.agent.validation.WorkspaceService;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.agent.tools.model.ToolRole;
+import org.remus.giteabot.agent.validation.Workspace;
+import org.remus.giteabot.agent.tools.model.ToolResult;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
-import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -55,7 +56,6 @@ public final class CodingAgentStrategy implements AgentStrategy {
     private final BranchSwitcher branchSwitcher;
     private final AgentToolRouter toolRouter;
     private final ToolCatalog catalog;
-    private final WorkspaceService workspaceService;
     private final AgentConfigProperties agentConfig;
     private final McpOrchestrationService mcpOrchestrationService;
     private final McpToolCatalog mcpToolCatalog;
@@ -102,7 +102,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
     public interface ContextFetcher {
         String fetch(String owner, String repo, String branch,
                      List<String> files, List<ImplementationPlan.ToolRequest> tools,
-                     java.nio.file.Path workspaceDir);
+                     Workspace workspace);
     }
 
 
@@ -114,7 +114,6 @@ public final class CodingAgentStrategy implements AgentStrategy {
                                BranchSwitcher branchSwitcher,
                                AgentToolRouter toolRouter,
                                ToolCatalog catalog,
-                               WorkspaceService workspaceService,
                                AgentConfigProperties agentConfig,
                                McpOrchestrationService mcpOrchestrationService,
                                McpToolCatalog mcpToolCatalog,
@@ -128,7 +127,6 @@ public final class CodingAgentStrategy implements AgentStrategy {
         this.branchSwitcher = branchSwitcher;
         this.toolRouter = toolRouter;
         this.catalog = catalog;
-        this.workspaceService = workspaceService;
         this.agentConfig = agentConfig;
         this.mcpOrchestrationService = mcpOrchestrationService;
         this.mcpToolCatalog = mcpToolCatalog;
@@ -161,7 +159,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
      *  calling API. */
     @Override
     public List<ToolDescriptor> toolDescriptors() {
-        return catalog.nativeDescriptors(ToolCatalog.Role.CODING, mcpToolCatalog, allowedBuiltinTools);
+        return catalog.nativeDescriptors(ToolRole.CODING, mcpToolCatalog, allowedBuiltinTools);
     }
 
     /**
@@ -194,7 +192,10 @@ public final class CodingAgentStrategy implements AgentStrategy {
         }
         if (attempt > maxRetries) {
             log.warn("Tool implementation loop exhausted {} attempts without full success", maxRetries);
-            return new StepDecision.Finish(LoopOutcome.fail(ctx.baseBranch()));
+            // The calls this round announced were never run, but the round is still the
+            // last one in the session: answering them keeps the turn replayable.
+            return new StepDecision.Finish(LoopOutcome.fail(ctx.baseBranch()),
+                    notExecuted(turn, "the implementation attempt budget for this run is exhausted"));
         }
         log.info("Tool implementation loop for issue #{}, attempt {}/{} (native, {} calls)",
                 ctx.issueNumber(), attempt, maxRetries, turn.toolCalls().size());
@@ -205,16 +206,20 @@ public final class CodingAgentStrategy implements AgentStrategy {
             requests.add(toRequest(call));
         }
 
-        // Always emit a thinking/plan comment so users see what the agent is about
-        // to do — providers often return only tool_calls with empty assistantText
-        // in native mode, which would otherwise leave the issue silent. Tool args
+        // Emit a thinking/plan comment for rounds that change files or run validation,
+        // so users see what the agent is about to do — providers often return only
+        // tool_calls with empty assistantText in native mode, which would otherwise
+        // leave the issue silent. Rounds that only read the repository (cat/rg/tree/...)
+        // post nothing: announcing every lookup floods the issue thread. Tool args
         // are truncated by the notification service to keep large/sensitive
         // write-file payloads out of issue comments.
-        notificationService.postNativeToolPlanComment(ctx.owner(), ctx.repo(), ctx.issueNumber(),
-                turn.assistantText(), requests);
+        if (requests.stream().anyMatch(this::isMutationOrValidation)) {
+            notificationService.postNativeToolPlanComment(ctx.owner(), ctx.repo(), ctx.commentTargetNumber(),
+                    turn.assistantText(), requests);
+        }
 
         BranchSwitcher.Result branchSwitchResult = branchSwitcher.apply(
-                ctx.workspaceDir(), ctx.baseBranch(), requests, ctx.issueNumber());
+                ctx.workspace(), ctx.baseBranch(), requests, ctx.issueNumber());
         ctx.setBaseBranch(branchSwitchResult.selectedBranch());
         List<ImplementationPlan.ToolRequest> remaining = branchSwitchResult.remainingToolRequests();
 
@@ -235,11 +240,12 @@ public final class CodingAgentStrategy implements AgentStrategy {
         // 3) Tool-execution round: respect the retry cap.
         if (toolRounds >= maxToolRounds) {
             log.warn("Reached max tool rounds ({}) — returning current result", maxToolRounds);
-            return new StepDecision.Finish(LoopOutcome.fail(ctx.baseBranch()));
+            return new StepDecision.Finish(LoopOutcome.fail(ctx.baseBranch()),
+                    notExecuted(turn, "the tool-round budget for this run is exhausted"));
         }
         toolRounds++;
 
-        List<ToolResult> rawResults = executeAllTools(ctx.workspaceDir(), remaining);
+        List<ToolResult> rawResults = executeAllTools(ctx.workspace(), remaining);
         boolean hasValidationTools = hasValidationTools(remaining);
         boolean validationPassed = !hasValidationTools || allValidationToolsPassed(remaining, rawResults);
 
@@ -247,7 +253,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
         for (int i = 0; i < remaining.size(); i++) {
             ImplementationPlan.ToolRequest req = remaining.get(i);
             if (!catalog.isSilent(req.getTool()) && !isMcpTool(req.getTool())) {
-                notificationService.postToolResultComment(ctx.owner(), ctx.repo(), ctx.issueNumber(),
+                notificationService.postToolResultComment(ctx.owner(), ctx.repo(), ctx.commentTargetNumber(),
                         req, rawResults.get(i));
             }
         }
@@ -267,7 +273,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
             if (hasValidationTools && validationPassed) {
                 log.info("All validation tools passed on attempt {} (native)", attempt);
             }
-            if (workspaceService.hasUncommittedChanges(ctx.workspaceDir())) {
+            if (ctx.workspace().hasUncommittedChanges()) {
                 // Validation is mandatory: if validation is enabled but the model
                 // never called a build/test tool, do NOT finish silently. Hand the
                 // tool results back together with an explicit instruction to run
@@ -287,7 +293,9 @@ public final class CodingAgentStrategy implements AgentStrategy {
                         .toolRequests(remaining)
                         .build();
                 sessionService.recordPlan(ctx.session(), plan.getSummary(), turn.assistantText());
-                return new StepDecision.Finish(LoopOutcome.success(ctx.baseBranch(), plan));
+                // The round already ran its tools; hand the results to the loop so the
+                // session keeps the pair instead of the announcement alone.
+                return new StepDecision.Finish(LoopOutcome.success(ctx.baseBranch(), plan), packaged);
             }
             log.info("Native tool round produced no Git-detectable workspace changes; continuing");
             attempt++;
@@ -322,7 +330,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
      * to exhaust the validation budget of a later, genuine tool round.</p>
      */
     private StepDecision nativeTextOnlyStep(AgentRunContext ctx, ChatTurn turn) {
-        if (workspaceService.hasUncommittedChanges(ctx.workspaceDir())) {
+        if (ctx.workspace().hasUncommittedChanges()) {
             ImplementationPlan plan = ImplementationPlan.builder()
                     .summary(turn.assistantText() == null || turn.assistantText().isBlank()
                             ? "Implementation produced workspace changes."
@@ -370,72 +378,21 @@ public final class CodingAgentStrategy implements AgentStrategy {
         return text.strip();
     }
 
-    /** Convert a single native {@link ToolCall} into a positional-args
-     *  {@link ImplementationPlan.ToolRequest} compatible with the existing
-     *  {@link AgentToolRouter}. */
+    /**
+     * Convert a single native {@link ToolCall} into a positional-args
+     * {@link ImplementationPlan.ToolRequest} compatible with the existing
+     * {@link AgentToolRouter}. The JSON-to-positional mapping itself lives in
+     * {@link ToolArguments} because the code-execution bridge needs the identical one.
+     */
     private ImplementationPlan.ToolRequest toRequest(ToolCall call) {
-        List<String> args = new ArrayList<>();
-        JsonNode root = call.args();
-        if (root != null && root.isObject()) {
-            // MCP tools accept arbitrary provider-defined schemas (any field name).
-            // Flattening only known property names would silently drop all of them
-            // and the MCP server would reject the call with a parameter-validation
-            // error. Pass the full args object as a single JSON-encoded arg so
-            // McpOrchestrationService.parseArguments can turn it back into a Map.
-            if (McpTools.looksLikeMcpTool(call.name())) {
-                args.add(root.toString());
-            } else {
-                // 1) varargs convention: a top-level "args" array.
-                JsonNode varargs = root.get("args");
-                if (varargs != null && varargs.isArray()) {
-                    varargs.forEach(node -> args.add(asString(node)));
-                } else {
-                    // 2) Typed schema (write-file/patch-file/mkdir/delete-file/cat/branch-switcher):
-                    //    flatten the known property order into positional args. We honour the
-                    //    schema ordering documented in ToolCatalog so the existing executors
-                    //    keep working unchanged.
-                    addIfPresent(root, "path", args);
-                    addIfPresent(root, "branch", args);
-                    addIfPresent(root, "content", args);
-                    addIfPresent(root, "search", args);
-                    addIfPresent(root, "replacement", args);
-                    addIfPresent(root, "startLine", args);
-                    addIfPresent(root, "endLine", args);
-                    // 3) Safety net: if the whitelist matched nothing but the args object
-                    //    actually carried fields, the model is either using a tool we don't
-                    //    recognise or a schema we haven't updated. Fall through to a JSON
-                    //    blob so the call still carries data and surface a warning so the
-                    //    schema drift gets noticed.
-                    if (args.isEmpty() && !root.isEmpty()) {
-                        log.warn("Tool '{}' called with unrecognised arg fields {} — "
-                                + "passing raw JSON. Update CodingAgentStrategy.toRequest if this tool "
-                                + "is supposed to be supported natively.",
-                                call.name(), fieldNames(root));
-                        args.add(root.toString());
-                    }
-                }
-            }
-        }
         return ImplementationPlan.ToolRequest.builder()
-                .id(call.id() == null || call.id().isBlank() ? java.util.UUID.randomUUID().toString() : call.id())
+                .id(call.id() == null || call.id().isBlank()
+                        ? java.util.UUID.randomUUID().toString()
+                        : call.id())
                 .tool(call.name())
-                .args(args)
+                .args(ToolArguments.toPositional(call.name(), call.args(),
+                        catalog.schemaOf(call.name()).orElse(null)))
                 .build();
-    }
-
-    private static List<String> fieldNames(JsonNode root) {
-        return new ArrayList<>(root.propertyNames());
-    }
-
-    private static void addIfPresent(JsonNode root, String field, List<String> out) {
-        JsonNode v = root.get(field);
-        if (v != null && !v.isMissingNode() && !v.isNull()) {
-            out.add(asString(v));
-        }
-    }
-
-    private static String asString(JsonNode node) {
-        return node.isString() ? node.asString() : node.toString();
     }
 
     /**
@@ -444,7 +401,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
      * the tool-execution path instead of the context-fetch path.
      */
     private boolean isMutationOrValidation(ImplementationPlan.ToolRequest req) {
-        return catalog.isFile(req.getTool()) || catalog.isValidation(req.getTool());
+        return catalog.mutatesWorkspace(req.getTool()) || catalog.isValidation(req.getTool());
     }
 
     /**
@@ -452,10 +409,29 @@ public final class CodingAgentStrategy implements AgentStrategy {
      *
      * <p>Validation runs are deliberately excluded: "run the tests and tell me whether
      * they pass" is a read-only request, so a {@code mvn}/test call must not close the
-     * answer exit. A file write that leaves no diff still counts as an attempt.</p>
+     * answer exit. A file write that leaves no diff still counts as an attempt. Uploads are
+     * excluded for the same reason: they read the workspace, they do not change it.</p>
      */
     private boolean isMutation(ImplementationPlan.ToolRequest req) {
-        return catalog.isFile(req.getTool());
+        return catalog.mutatesWorkspace(req.getTool());
+    }
+
+    /**
+     * Answers every call the round announced with a synthetic "not executed" result.
+     *
+     * <p>A give-up branch ends the loop on a tool-call turn without running the calls.
+     * Left unanswered, the assistant turn loses its payload when the session is
+     * replayed (providers reject a {@code tool_calls} block without a matching
+     * {@code tool_result}), so the follow-up run reads the turn as an announcement
+     * with no outcome and repeats the call. The writer's wrap-up round already
+     * answers refused calls this way.</p>
+     */
+    private static List<StepDecision.ToolCallResult> notExecuted(ChatTurn turn, String reason) {
+        List<StepDecision.ToolCallResult> results = new ArrayList<>(turn.toolCalls().size());
+        for (ToolCall call : turn.toolCalls()) {
+            results.add(new StepDecision.ToolCallResult(call.id(), "not executed — " + reason));
+        }
+        return results;
     }
 
     /** Execute {@code requests} and turn the results into
@@ -464,7 +440,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
     private List<StepDecision.ToolCallResult> executeAndPackage(AgentRunContext ctx,
                                                                 List<ImplementationPlan.ToolRequest> requests,
                                                                 List<ToolCall> originalCalls) {
-        List<ToolResult> raw = executeAllTools(ctx.workspaceDir(), requests);
+        List<ToolResult> raw = executeAllTools(ctx.workspace(), requests);
         return packageResults(requests, raw, originalCalls);
     }
 
@@ -496,7 +472,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
         log.info("Tool implementation loop for issue #{}, attempt {}/{}",
                 ctx.issueNumber(), attempt, maxRetries);
 
-        notificationService.postAiThinkingComment(ctx.owner(), ctx.repo(), ctx.issueNumber(), aiResponse);
+        notificationService.postAiThinkingComment(ctx.owner(), ctx.repo(), ctx.commentTargetNumber(), aiResponse);
 
         ImplementationPlan plan = responseParser.parseAiResponse(aiResponse);
         if (plan == null) {
@@ -513,10 +489,10 @@ public final class CodingAgentStrategy implements AgentStrategy {
             fileRequestRounds++;
             log.info("AI requesting additional context (round {}/{})", fileRequestRounds, maxContextRounds);
             BranchSwitcher.Result branchSwitchResult = branchSwitcher.apply(
-                    ctx.workspaceDir(), ctx.baseBranch(), plan.getRequestTools(), ctx.issueNumber());
+                    ctx.workspace(), ctx.baseBranch(), plan.getRequestTools(), ctx.issueNumber());
             ctx.setBaseBranch(branchSwitchResult.selectedBranch());
             String fetched = fetchContext.fetch(ctx.owner(), ctx.repo(), ctx.baseBranch(),
-                    plan.getRequestFiles(), branchSwitchResult.remainingToolRequests(), ctx.workspaceDir());
+                    plan.getRequestFiles(), branchSwitchResult.remainingToolRequests(), ctx.workspace());
             String ctxMsg = "Here is the requested repository context:\n" + fetched
                     + "\n\nNow implement the issue using `runTools`. "
                     + "Use write-file/patch-file for changes and include validation tools.";
@@ -542,7 +518,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
         if (requests.stream().anyMatch(this::isMutation)) {
             implementationAttempted = true;
         }
-        List<ToolResult> results = executeAllTools(ctx.workspaceDir(), requests);
+        List<ToolResult> results = executeAllTools(ctx.workspace(), requests);
         boolean hasValidationTools = hasValidationTools(requests);
         boolean validationPassed = !hasValidationTools || allValidationToolsPassed(requests, results);
 
@@ -550,7 +526,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
         for (int i = 0; i < requests.size(); i++) {
             ImplementationPlan.ToolRequest req = requests.get(i);
             if (!catalog.isSilent(req.getTool()) && !isMcpTool(req.getTool())) {
-                notificationService.postToolResultComment(ctx.owner(), ctx.repo(), ctx.issueNumber(),
+                notificationService.postToolResultComment(ctx.owner(), ctx.repo(), ctx.commentTargetNumber(),
                         req, results.get(i));
             }
         }
@@ -588,7 +564,7 @@ public final class CodingAgentStrategy implements AgentStrategy {
                                          ImplementationPlan plan,
                                          List<ImplementationPlan.ToolRequest> requests,
                                          List<ToolResult> results) {
-        if (workspaceService.hasUncommittedChanges(ctx.workspaceDir())) {
+        if (ctx.workspace().hasUncommittedChanges()) {
             return new StepDecision.Finish(LoopOutcome.success(ctx.baseBranch(), plan));
         }
         log.info("Tool execution produced no Git-detectable workspace changes; asking AI to correct");
@@ -604,12 +580,12 @@ public final class CodingAgentStrategy implements AgentStrategy {
                 + "Inspect the files with context tools if needed, then use write-file or patch-file so Git has actual changes to commit.";
     }
 
-    private List<ToolResult> executeAllTools(java.nio.file.Path workspaceDir,
+    private List<ToolResult> executeAllTools(Workspace workspace,
                                              List<ImplementationPlan.ToolRequest> requests) {
         List<ToolResult> results = new ArrayList<>();
         for (ImplementationPlan.ToolRequest req : requests) {
             results.add(toolRouter.execute(AgentToolRouter.Mode.CODING,
-                    new ToolCallContext(null, null, null, workspaceDir, req)));
+                    new ToolCallContext(null, null, null, workspace, req)));
         }
         return results;
     }

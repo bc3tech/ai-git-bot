@@ -1,9 +1,10 @@
 package org.remus.giteabot.ai.openrouter;
 
-import org.remus.giteabot.admin.AiIntegration;
+import org.remus.giteabot.admin.entity.AiIntegration;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.ai.AiProviderMetadata;
-import org.remus.giteabot.ai.ModelFlavor;
+import org.remus.giteabot.ai.model.AiProviderType;
+import org.remus.giteabot.config.ApplicationName;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
 import org.springframework.boot.http.client.HttpClientSettings;
@@ -23,28 +24,26 @@ public class OpenRouterProviderMetadata implements AiProviderMetadata {
     // Popular model suggestions checked at https://openrouter.ai/models?order=most-popular on 2026-10-05.
     public static final List<String> SUGGESTED_MODELS = List.of(
             "openrouter/auto",
-            "deepseek/deepseek-v4.1-flash",
-            "z-ai/glm-5.3-flash",
-            "xiaomi/mimo-v2.6-flash"
+            "tencent/hy4-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "z-ai/glm-5.3-flash"
     );
     private final RestClient.Builder restClientBuilder;
+    private final ApplicationName applicationName;
 
     /** Retains configured timeouts/TLS settings, but never redirects a credential to another host. */
-    public OpenRouterProviderMetadata(ObjectProvider<RestClient.Builder> builders, HttpClientSettings settings) {
-        this.restClientBuilder = builders.getObject().requestFactory(ClientHttpRequestFactoryBuilder.detect()
+    public OpenRouterProviderMetadata(ObjectProvider<RestClient.Builder> builders,
+                                      ClientHttpRequestFactoryBuilder<?> requestFactoryBuilder,
+                                      HttpClientSettings settings, ApplicationName applicationName) {
+        this.restClientBuilder = builders.getObject().requestFactory(requestFactoryBuilder
                 .build(settings.withRedirects(HttpRedirects.DONT_FOLLOW)));
+        this.applicationName = applicationName;
     }
 
-    @Override public String getProviderType() { return "openrouter"; }
+    @Override public AiProviderType getProviderType() { return AiProviderType.OPENROUTER; }
     @Override public String getDefaultApiUrl() { return OpenRouterRegion.GLOBAL.getApiRoot(); }
     @Override public List<String> getSuggestedModels() { return SUGGESTED_MODELS; }
     @Override public boolean requiresApiKey() { return true; }
-
-    @Override
-    public List<ModelFlavor> getFlavors() {
-        return List.of(new ModelFlavor("openrouter", "standard", "Provider default",
-                "Use the selected model's default reasoning behavior."));
-    }
 
     @Override
     public boolean requiresRetainedKeyValidation(AiIntegration previous, AiIntegration updated) {
@@ -52,9 +51,15 @@ public class OpenRouterProviderMetadata implements AiProviderMetadata {
     }
 
     @Override
+    public void canonicalize(AiIntegration integration) {
+        if (integration.getOpenRouterRegion() != null) {
+            integration.setApiUrl(integration.getOpenRouterRegion().getApiRoot());
+        }
+    }
+
+    @Override
     public void validateConfiguration(AiIntegration integration, String apiKey) {
         validateSettings(integration);
-        integration.setApiUrl(integration.getOpenRouterRegion().getApiRoot());
         if (apiKey == null || apiKey.isBlank()) {
             if (integration.getId() == null || integration.getApiKey() == null || integration.getApiKey().isBlank()) {
                 throw new IllegalArgumentException("OpenRouter requires an inference API key");
@@ -114,7 +119,8 @@ public class OpenRouterProviderMetadata implements AiProviderMetadata {
         validateSettings(integration);
         return new OpenRouterClient(restClient, integration.getModel(), integration.getMaxTokens(),
                 !integration.isUseLegacyToolCalling(), new OpenRouterRequest.ProviderPreferences(true, false,
-                integration.getOpenRouterDataCollection().getWireValue(), integration.isOpenRouterZdr()));
+                integration.getOpenRouterDataCollection().getWireValue(), integration.isOpenRouterZdr()),
+                applicationName.get());
     }
 
     private void validateSettings(AiIntegration integration) {

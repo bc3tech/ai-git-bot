@@ -39,7 +39,7 @@
                                     onchange="updateFormFields()">
                                 <option value="" th:text="#{message.selectProvider}">Select a provider...</option>
                                 <option th:each="type : ${providerTypes}"
-                                        th:value="${type}" th:text="${type}"></option>
+                                        th:value="${type}" th:text="${type.displayName}"></option>
                             </select>
                             <div class="form-text" th:text="#{help.gitProvider}">The Git hosting platform you want to connect to.</div>
                         </div>
@@ -61,8 +61,8 @@
                                     onchange="updateSshFields()">
                                 <option th:each="transportType : ${transportTypes}"
                                         th:value="${transportType}"
-                                        th:disabled="${transportType == T(org.remus.giteabot.repository.GitTransport).SSH && !sshEncryptionEnabled && integration.transport != T(org.remus.giteabot.repository.GitTransport).SSH}"
-                                        th:text="${transportType == T(org.remus.giteabot.repository.GitTransport).HTTP ? #messages.msg('gitTransport.http') : #messages.msg('gitTransport.ssh')}">
+                                        th:disabled="${transportType == T(org.remus.giteabot.repository.model.GitTransport).SSH && !sshEncryptionEnabled && integration.transport != T(org.remus.giteabot.repository.model.GitTransport).SSH}"
+                                        th:text="${transportType == T(org.remus.giteabot.repository.model.GitTransport).HTTP ? #messages.msg('gitTransport.http') : #messages.msg('gitTransport.ssh')}">
                                 </option>
                             </select>
                             <div class="form-text" th:text="#{help.git.transport}">
@@ -74,27 +74,17 @@
                             </div>
                         </div>
 
-                        <div class="col-12" th:if="${integration.providerType == T(org.remus.giteabot.repository.RepositoryType).GITEA}">
+                        <div class="col-12" th:if="${integration.providerType == T(org.remus.giteabot.repository.model.RepositoryType).GITEA}">
                             <div class="alert alert-info" th:text="#{help.git.sshAutomaticSetup}">
                                 Save the URL and API token first. Automatic setup uses the saved configuration.
                             </div>
                             <a class="btn btn-outline-primary mb-3"
-                               th:if="${integration.id != null && sshEncryptionEnabled && integration.token != null && !integration.token.isBlank() && integration.transport != T(org.remus.giteabot.repository.GitTransport).SSH}"
+                               th:if="${integration.id != null && sshEncryptionEnabled && integration.token != null && !integration.token.isBlank() && integration.transport != T(org.remus.giteabot.repository.model.GitTransport).SSH}"
                                th:href="@{/git-integrations/{id}/ssh/setup(id=${integration.id})}"
                                th:text="#{button.setupSshAutomatically}">Set up SSH automatically</a>
                             <div class="form-text mb-3" th:if="${integration.hasManagedSshKeyTracking()}"
                                  th:text="#{help.git.sshManagedKey}">
                                 This integration tracks a managed Gitea key. Credential changes remove it first.
-                            </div>
-                        </div>
-
-                        <!-- Username field - shown for Bitbucket only -->
-                        <div class="col-md-6" id="usernameField" style="display: none;">
-                            <label for="username" class="form-label" th:text="#{label.username}">Username</label>
-                            <input type="text" class="form-control" id="username" th:field="*{username}"
-                                   th:placeholder="#{placeholder.gitUsername}" placeholder="e.g. your-bitbucket-username"/>
-                            <div class="form-text" th:text="#{help.git.bitbucketUsername}">
-                                Your Bitbucket username (used together with the App Password for authentication).
                             </div>
                         </div>
 
@@ -178,7 +168,7 @@
                             <select class="form-select" id="postReviewAction" th:field="*{postReviewAction}">
                                 <option th:each="action : ${postReviewActions}"
                                         th:value="${action}"
-                                        th:text="${action == T(org.remus.giteabot.repository.PostReviewAction).NONE ? #messages.msg('postReviewAction.none') : (action == T(org.remus.giteabot.repository.PostReviewAction).APPROVE ? #messages.msg('postReviewAction.approve') : #messages.msg('postReviewAction.requestChanges'))}">
+                                        th:text="${action == T(org.remus.giteabot.repository.model.PostReviewAction).NONE ? #messages.msg('postReviewAction.none') : (action == T(org.remus.giteabot.repository.model.PostReviewAction).APPROVE ? #messages.msg('postReviewAction.approve') : #messages.msg('postReviewAction.requestChanges'))}">
                                 </option>
                             </select>
                             <div class="form-text" th:text="#{help.git.postReviewAction}">
@@ -187,6 +177,8 @@
                         </div>
                     </div>
 
+                    <div class="mt-4" id="testConnectionResult" aria-live="polite"></div>
+
                     <div class="mt-4">
                         <button type="submit" class="btn btn-primary">
                             <i class="bi bi-check-lg"></i> <span th:text="#{button.save}">Save</span>
@@ -194,12 +186,47 @@
                         <a th:href="@{/git-integrations}" class="btn btn-secondary ms-2">
                             <i class="bi bi-x-lg"></i> <span th:text="#{button.cancel}">Cancel</span>
                         </a>
+                        <button type="button" class="btn btn-outline-primary ms-2" id="testConnectionBtn"
+                                th:title="#{help.git.testConnection}">
+                            <i class="bi bi-plug"></i> <span th:text="#{button.testConnection}">Test connection</span>
+                        </button>
                     </div>
                 </form>
             </div>
         </div>
 
-        <th:block th:unless="${integration.deletionPending}">
+        <!--
+            Asked only when an Azure DevOps URL names no organization (e.g. https://dev.azure.com):
+            the token is identified inside one. Outside the form, so it is never saved and Enter
+            cannot submit the form.
+        -->
+        <div class="modal fade" id="testOrganizationModal" tabindex="-1"
+             aria-labelledby="testOrganizationModalLabel" aria-hidden="true"
+             th:unless="${integration.deletionPending}">
+            <div class="modal-dialog">
+                <form class="modal-content" id="testOrganizationForm">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="testOrganizationModalLabel" th:text="#{button.testConnection}">Test connection</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" th:aria-label="#{button.cancel}" aria-label="Cancel"></button>
+                    </div>
+                    <div class="modal-body">
+                        <label for="testOrganization" class="form-label" th:text="#{label.testOrganization}">Organization to test with</label>
+                        <input type="text" class="form-control" id="testOrganization" autocomplete="off" required/>
+                        <div class="form-text" th:text="#{help.git.testOrganization}">
+                            The URL names no organization, and Azure DevOps identifies a token per organization. Enter an organization (or collection) the token can access.
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" th:text="#{button.cancel}">Cancel</button>
+                        <button type="submit" class="btn btn-primary">
+                            <i class="bi bi-plug"></i> <span th:text="#{button.testConnection}">Test connection</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <th:block th:unless="${integration.deletionPending}" th:with="testTimeoutSeconds=60">
         <script th:inline="javascript">
             /*<![CDATA[*/
             const isEditMode = /*[[${integration.id != null}]]*/ false;
@@ -242,8 +269,6 @@
                 const urlField = document.getElementById('urlField');
                 const urlInput = document.getElementById('url');
                 const urlDescription = document.getElementById('urlDescription');
-                const usernameField = document.getElementById('usernameField');
-                const usernameInput = document.getElementById('username');
                 const tokenLabel = document.getElementById('tokenLabel');
                 const tokenDescription = document.getElementById('tokenDescription');
                 const reviewTriggerNotice = document.getElementById('reviewTriggerNotice');
@@ -253,7 +278,6 @@
 
                 // Reset visibility
                 urlField.style.display = 'block';
-                usernameField.style.display = 'none';
                 reviewTriggerNotice.style.display = 'none';
                 postReviewActionField.style.display = 'none';
                 transportField.style.display = 'none';
@@ -264,8 +288,6 @@
                     urlInput.required = true;
                     urlInput.placeholder = 'e.g. https://gitea.example.com';
                     urlDescription.textContent = /*[[#{help.git.giteaUrl}]]*/ 'The base URL of your Gitea instance (e.g. https://gitea.example.com).';
-                    usernameField.style.display = 'none';
-                    usernameInput.required = false;
                     tokenLabel.textContent = /*[[#{label.token}]]*/ 'Token';
                     tokenDescription.textContent = /*[[#{help.git.giteaToken}]]*/ 'A Gitea access token with repository read/write permissions.';
                     reviewTriggerNotice.style.display = 'block';
@@ -274,8 +296,6 @@
                     // GitHub: Token only (URL is fixed)
                     urlField.style.display = 'none';
                     urlInput.required = false;
-                    usernameField.style.display = 'none';
-                    usernameInput.required = false;
                     tokenLabel.textContent = /*[[#{label.personalAccessToken}]]*/ 'Personal Access Token';
                     tokenDescription.textContent = /*[[#{help.git.githubToken}]]*/ 'A GitHub Personal Access Token (classic) or Fine-grained token with repository permissions.';
                     reviewTriggerNotice.style.display = 'block';
@@ -285,28 +305,32 @@
                     urlInput.required = true;
                     urlInput.placeholder = 'e.g. https://gitlab.com or https://gitlab.yourdomain.com';
                     urlDescription.textContent = /*[[#{help.git.gitlabUrl}]]*/ 'The base URL of your GitLab instance (e.g. https://gitlab.com for gitlab.com, or https://gitlab.yourdomain.com for self-managed).';
-                    usernameField.style.display = 'none';
-                    usernameInput.required = false;
                     tokenLabel.textContent = /*[[#{label.personalAccessToken}]]*/ 'Personal Access Token';
                     tokenDescription.textContent = /*[[#{help.git.gitlabToken}]]*/ 'A GitLab Personal Access Token with api and read_repository scopes. See GitLab Settings → Access Tokens.';
                     reviewTriggerNotice.style.display = 'block';
                     postReviewActionField.style.display = 'block';
                 } else if (providerType === 'BITBUCKET') {
-                    // Bitbucket: Username + Token (App Password)
+                    // Bitbucket: Atlassian API token (URL is fixed)
                     urlField.style.display = 'none';
                     urlInput.required = false;
-                    usernameField.style.display = 'block';
-                    usernameInput.required = true;
-                    tokenLabel.textContent = /*[[#{label.appPassword}]]*/ 'App Password';
-                    tokenDescription.textContent = /*[[#{help.git.bitbucketToken}]]*/ 'A Bitbucket App Password with repository read/write permissions. Create one at Bitbucket Settings → App passwords.';
+                    tokenLabel.textContent = /*[[#{label.apiToken}]]*/ 'API Token';
+                    tokenDescription.textContent = /*[[#{help.git.bitbucketToken}]]*/ 'An Atlassian API token with Bitbucket scopes.';
                     reviewTriggerNotice.style.display = 'block';
+                } else if (providerType === 'AZURE_DEVOPS') {
+                    // Azure DevOps: URL + Personal Access Token; the organization lives in the repo address.
+                    urlField.style.display = 'block';
+                    urlInput.required = true;
+                    urlInput.placeholder = 'e.g. https://dev.azure.com or https://tfs.example.com/tfs';
+                    urlDescription.textContent = /*[[#{help.git.azureDevopsUrl}]]*/ 'https://dev.azure.com for Azure DevOps Services, where one integration serves every organization the token can access, https://dev.azure.com/your-organization for a single organization, or your Azure DevOps Server URL, e.g. https://tfs.example.com/tfs. On Azure DevOps Server the collection is optional: without it one integration serves every collection, with it (…/tfs/DefaultCollection) only that one.';
+                    tokenLabel.textContent = /*[[#{label.personalAccessToken}]]*/ 'Personal Access Token';
+                    tokenDescription.textContent = /*[[#{help.git.azureDevopsToken}]]*/ 'An Azure DevOps Personal Access Token with Code (read & write), Pull Request Threads (read & write) and Identity (read) scopes. Create one under User settings → Personal access tokens.';
+                    reviewTriggerNotice.style.display = 'block';
+                    postReviewActionField.style.display = 'block';
                 } else {
                     // Default / no selection
                     urlField.style.display = 'block';
                     urlInput.required = true;
                     urlDescription.textContent = /*[[#{help.git.genericUrl}]]*/ 'The base URL of your Git server.';
-                    usernameField.style.display = 'none';
-                    usernameInput.required = false;
                     tokenLabel.textContent = /*[[#{label.token}]]*/ 'Token';
                     tokenDescription.textContent = /*[[#{help.git.tokenDescription}]]*/ 'The access token for API authentication.';
                 }
@@ -318,6 +342,135 @@
                 }
                 updateSshFields();
             }
+
+            // ---- Connection test: checks the form's current values without saving them ----
+            const testConnectionUrl = /*[[@{/git-integrations/test}]]*/ '/git-integrations/test';
+            // Gives up on a server that accepts the connection but never answers; the bot's HTTP connect timeout catches the rest.
+            const testConnectionTimeoutSeconds = /*[[${testTimeoutSeconds}]]*/ 60;
+            const testMessages = {
+                running: /*[[#{test.git.running}]]*/ 'Testing connection…',
+                username: /*[[#{test.git.username}]]*/ 'Username',
+                displayName: /*[[#{test.git.displayName}]]*/ 'Name',
+                email: /*[[#{test.git.email}]]*/ 'E-mail',
+                emailHidden: /*[[#{test.git.emailHidden}]]*/ 'Not readable with this token',
+                details: /*[[#{test.git.details}]]*/ 'Details',
+                requestFailed: /*[[#{test.git.requestFailed}]]*/ 'The test could not be run. Reload the page and try again.',
+                clientTimeout: /*[[#{test.git.clientTimeout(${testTimeoutSeconds})}]]*/ 'The bot did not answer within 60 seconds.'
+            };
+
+            function renderTestResult(result) {
+                const container = document.getElementById('testConnectionResult');
+                container.replaceChildren();
+                const alert = document.createElement('div');
+                alert.className = 'alert mb-0 ' + (result.success ? 'alert-success' : 'alert-danger');
+                const message = document.createElement('div');
+                message.textContent = result.message;
+                alert.appendChild(message);
+
+                if (result.success) {
+                    const list = document.createElement('dl');
+                    list.className = 'row mb-0 mt-2';
+                    // Not written as a nested array literal: Thymeleaf's JavaScript inlining reads double brackets as an expression.
+                    function addEntry(label, text, muted) {
+                        const term = document.createElement('dt');
+                        term.className = 'col-sm-3';
+                        term.textContent = label;
+                        const value = document.createElement('dd');
+                        value.className = 'col-sm-9 mb-1' + (muted ? ' fst-italic' : '');
+                        value.textContent = text;
+                        list.append(term, value);
+                    }
+                    addEntry(testMessages.username, result.username, false);
+                    addEntry(testMessages.displayName, result.displayName, false);
+                    addEntry(testMessages.email, result.email || testMessages.emailHidden, !result.email);
+                    alert.appendChild(list);
+                }
+
+                if (result.detail) {
+                    const details = document.createElement('details');
+                    details.className = 'mt-2';
+                    const summary = document.createElement('summary');
+                    summary.textContent = testMessages.details;
+                    const pre = document.createElement('pre');
+                    pre.className = 'mb-0 mt-2 small text-wrap text-break';
+                    pre.textContent = result.detail;
+                    details.append(summary, pre);
+                    alert.appendChild(details);
+                }
+                container.appendChild(alert);
+            }
+
+            function runConnectionTest(organization) {
+                const button = document.getElementById('testConnectionBtn');
+                const form = button.closest('form');
+                const body = new FormData(form);
+                if (organization) body.set('testOrganization', organization);
+                const container = document.getElementById('testConnectionResult');
+                const controller = new AbortController();
+                const timer = setTimeout(function() { controller.abort(); }, testConnectionTimeoutSeconds * 1000);
+
+                button.disabled = true;
+                container.replaceChildren();
+                const running = document.createElement('div');
+                running.className = 'text-muted';
+                const spinner = document.createElement('span');
+                spinner.className = 'spinner-border spinner-border-sm me-2';
+                spinner.setAttribute('role', 'status');
+                running.append(spinner, document.createTextNode(testMessages.running));
+                container.appendChild(running);
+
+                fetch(testConnectionUrl, {
+                    method: 'POST',
+                    body: body,
+                    headers: {'Accept': 'application/json'},
+                    signal: controller.signal
+                })
+                    .then(function(response) {
+                        if (!response.ok) throw new Error('HTTP ' + response.status);
+                        return response.json();
+                    })
+                    .then(function(result) {
+                        if (result.organizationRequired) {
+                            container.replaceChildren();
+                            bootstrap.Modal.getOrCreateInstance(document.getElementById('testOrganizationModal')).show();
+                        } else {
+                            renderTestResult(result);
+                        }
+                    })
+                    .catch(function(error) {
+                        const timedOut = error.name === 'AbortError';
+                        renderTestResult({
+                            success: false,
+                            message: timedOut ? testMessages.clientTimeout : testMessages.requestFailed,
+                            detail: timedOut ? null : String(error.message || error)
+                        });
+                    })
+                    .finally(function() {
+                        clearTimeout(timer);
+                        button.disabled = false;
+                    });
+            }
+
+            document.addEventListener('DOMContentLoaded', function() {
+                document.getElementById('testConnectionBtn').addEventListener('click', function() {
+                    runConnectionTest(null);
+                });
+
+                const modalElement = document.getElementById('testOrganizationModal');
+                const organizationInput = document.getElementById('testOrganization');
+                modalElement.addEventListener('shown.bs.modal', function() {
+                    organizationInput.focus();
+                    organizationInput.select();
+                });
+                // The entered value stays in the field, so a repeated test offers it again.
+                document.getElementById('testOrganizationForm').addEventListener('submit', function(event) {
+                    event.preventDefault();
+                    const organization = organizationInput.value.trim();
+                    if (!organization) return;
+                    bootstrap.Modal.getOrCreateInstance(modalElement).hide();
+                    runConnectionTest(organization);
+                });
+            });
 
             // Initialize on page load
             document.addEventListener('DOMContentLoaded', function() {

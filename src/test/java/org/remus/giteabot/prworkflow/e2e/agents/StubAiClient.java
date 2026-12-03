@@ -1,11 +1,11 @@
 package org.remus.giteabot.prworkflow.e2e.agents;
 
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.springframework.web.client.HttpClientErrorException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -92,11 +92,6 @@ public final class StubAiClient implements AiClient {
 
     @Override public String submitReviewPrompt(String s, String m, String u) { return ""; }
     @Override public boolean isPromptTooLongError(HttpClientErrorException e) { return false; }
-
-    @Override
-    public void reportError(Throwable error) {
-
-    }
 
     @Override
     public String getModel() {

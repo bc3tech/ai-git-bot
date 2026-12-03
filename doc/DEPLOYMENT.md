@@ -11,6 +11,7 @@ This guide covers deploying the AI-Git-Bot Gateway using Docker Compose.
   - GitHub / GitHub Enterprise: See [GitHub Setup](GITHUB_SETUP.md)
   - GitLab / GitLab CE/EE: See [GitLab Setup](GITLAB_SETUP.md)
   - Bitbucket Cloud: See [Bitbucket Setup](BITBUCKET_SETUP.md)
+  - Azure DevOps: See [Azure DevOps Setup](AZURE_DEVOPS_SETUP.md)
 - API credentials for your chosen AI provider (Anthropic, OpenAI) or a local Ollama/llama.cpp instance
 
 ## Quick Start
@@ -27,7 +28,7 @@ Then:
 1. Navigate to `http://localhost:8080` to complete initial setup
 2. Create your admin account
 3. Configure AI and Git integrations via the web UI
-4. Create a bot and configure webhooks in your Git provider (Gitea, GitHub, GitLab, or Bitbucket)
+4. Create a bot and configure webhooks in your Git provider (Gitea, GitHub, GitLab, Bitbucket, or Azure DevOps)
 
 See the [User Guide](USER_GUIDE.md) for detailed instructions.
 
@@ -91,6 +92,77 @@ volumes:
 | `DATABASE_USERNAME` | Database username (default: `giteabot`) |
 | `DATABASE_PASSWORD` | Database password |
 
+### Configuration Document (Optional)
+
+Back an instance from a configuration document instead of clicking through the admin UI.
+The generator on [gitbot.eu/trial](https://gitbot.eu/trial) writes one, together with a
+compose file that sets these variables. A complete reference — every editable property of
+every entity — is in
+[`doc/examples/full-configuration`](examples/full-configuration/docker-compose.yml).
+
+| Variable | Description |
+|----------|-------------|
+| `APP_CONFIG_JSON` | The document itself, inline (a YAML literal block in a compose file). |
+| `APP_CONFIG_FILE` | Path to the document. Wins over `APP_CONFIG_JSON` when both are set. |
+
+Without either variable the application behaves exactly as before: the administrator account,
+the AI and Git integrations and the bot are created in the admin UI, and no banner appears.
+With a document, these rules apply:
+
+- The import runs **only while no admin user exists**, i.e. only into an empty database.
+  On an in-memory database (`jdbc:h2:mem:…`) that is every start; on a persistent database
+  it is the first start of an empty volume and never again. A restart therefore cannot
+  overwrite changes made in the UI.
+- The document is the entity model — one array per configuration table, entities with
+  their own field names, `@ManyToOne` references as `{"name": …}`. Unknown keys are
+  ignored, so an older image tolerates a newer generator.
+- A row the document declares **overrides** the seeded row of the same name, field by
+  field: omitted values keep their stored value, and a declared `selectedTools` /
+  `selectedWorkflows` list replaces the existing selection. The import only runs on an
+  empty database, so the only rows it can meet are Flyway seeds — operator-created data is
+  never modified. The `defaultEntry` flag is never taken from a document.
+- The default tool configuration is extended at startup with every built-in tool the running
+  build ships, **except** `execute-code` (see `DefaultToolSetInitializer`, and
+  `BotToolConfigurationService.OPT_IN_TOOLS` for the list). Neither the migrations nor the
+  startup extension put it in the Default row: that row cannot be edited afterwards, so a
+  code-execution tool in it would be permanent and opt-out for every bot that never attached a
+  tool configuration of its own. A bot gets it only from a configuration that selects it.
+  Instances upgraded from an older image gain the other new tools on the next start;
+  `execute-code` is never among them.
+- At least one `adminUsers` entry needs both a `username` and a plaintext `password` (hashed
+  on import). A document without such an entry is refused before the first row is written:
+  nothing is imported and the instance starts unconfigured, ready for `/setup`. The alternative
+  would be worse — the importer only runs while no admin user exists, so a document that creates
+  none would be applied again on every start, merged over its own previous import, and `/setup`
+  would stay claimable on a persistent instance. Exported documents carry no password by
+  design, so an export needs one added before it can serve as a document. Any further
+  passwordless entry is skipped with a warning.
+- Credentials are plaintext in the document and encrypted on import
+  (`APP_ENCRYPTION_KEY`); the document itself is a secret file. Remove the variable after
+  the first start.
+- `workflowConfigurations[*].selectedWorkflows[*].workflowKey` is validated against the
+  registered workflows of that kind; an unknown key fails the import instead of silently
+  disabling a workflow.
+- `eventHookEndpoints[*].bot` scopes an endpoint to one bot and is written as a reference,
+  `{"name": "demo-bot"}`; a name the document does not declare fails the import. Leaving it
+  out means the endpoint receives every bot's events (`repoOwner` / `repoName` narrow it
+  further). The internal id never appears in the document, and an exported endpoint carries its
+  bot by name so a re-import keeps the scope instead of widening it.
+- `GET /config/export` (authenticated, admin UI session) returns the running instance in
+  the same shape. The same download is a button in the admin UI under **System settings →
+  General application settings**, so it is always reachable — not only through the banner.
+  The response carries every decrypted credential, so it is sent with `Cache-Control:
+  no-store` and every fetch is logged with the account that asked for it.
+
+A failure is logged at ERROR and never aborts the container: the instance starts
+unconfigured and `/setup` remains available. The import runs before the servlet container
+binds its port, so `/setup` cannot be reached while a document is being applied — on a public
+trial instance that would otherwise let a visitor create a competing administrator account.
+The admin UI shows a banner stating whether the document is applied on every start (in-memory
+database), was applied once (persistent), is present but ignored because the database already
+has data, or was present and could not be imported (the log names the cause; `/setup` finishes
+the job).
+
 ### Secret References (Optional)
 
 Configuration fields that support [secret references](SECRET_REFERENCES.md) can pull values from the environment with `${env:NAME}` instead of holding the credential itself. Only explicitly whitelisted variables are readable:
@@ -139,11 +211,36 @@ These variables control how much repository and issue context is sent to the age
 
 See [Agent Documentation](AGENT.md) for full details.
 
+### File Transfer (Optional)
+
+Allowlists and limits of the opt-in `download-file` and `upload-file` agent tools. They are global; whether a bot may use the tools is decided by selecting them in its tool configuration. An empty host allowlist disables the tool, and `upload-file` also stays disabled until `AGENT_FILE_TRANSFER_UPLOAD_ALLOWED_PATHS` is set. List values are comma-separated. Timeouts reuse `AGENT_VALIDATION_TOOL_TIMEOUT_SECONDS`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AGENT_FILE_TRANSFER_DOWNLOAD_ALLOWED_HOSTS` |  | Hosts `download-file` may fetch from: exact host (`files.example.com`) or suffix wildcard (`*.example.com`, any subdomain). Empty disables the tool. |
+| `AGENT_FILE_TRANSFER_DOWNLOAD_ALLOWED_PATHS` | `**` | Repository-relative globs a download may be written to (e.g. `assets/**`). |
+| `AGENT_FILE_TRANSFER_DOWNLOAD_MAX_FILE_SIZE` | `25MB` | Largest file a download may produce; enforced while streaming. |
+| `AGENT_FILE_TRANSFER_DOWNLOAD_ALLOWED_CONTENT_TYPES` |  | MIME types a download may have, detected from the file's bytes (e.g. `image/png,image/jpeg`). Empty accepts any type. |
+| `AGENT_FILE_TRANSFER_UPLOAD_ALLOWED_HOSTS` |  | Hosts `upload-file` may send to; same pattern syntax. Empty disables the tool. |
+| `AGENT_FILE_TRANSFER_UPLOAD_ALLOWED_PATHS` |  | Repository-relative globs of files that may be uploaded (e.g. `inputs/**`). Empty disables the tool; there is deliberately no default. |
+| `AGENT_FILE_TRANSFER_UPLOAD_MAX_FILE_SIZE` | `25MB` | Largest file that may be uploaded. |
+| `AGENT_FILE_TRANSFER_MAX_REDIRECTS` | `3` | Redirects one transfer may follow; every hop is checked like the first URL. |
+| `AGENT_FILE_TRANSFER_ALLOW_PRIVATE_ADDRESSES` | `false` | Permit loopback, private, link-local (cloud metadata) and other internal addresses. Leave `false` in production. |
+
+See [Binary Assets](FILE_TRANSFER.md) for the security model and the `Asset-Source` commit trailers.
+
 ### Workspaces (Optional)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GITEABOT_WORKSPACES_DIR` |  | Optional host-visible root for private agent workspace parents. |
+| `GITEABOT_WORKSPACES_CLONE_TIMEOUT_SECONDS` | `300` | Budget (seconds) for one clone, PR-head fetch or checkout while preparing an agent workspace. Raise it for very large repositories: a shallow clone of a repo with tens of thousands of files can take minutes on a slow link, and an exhausted budget surfaces as a skipped workflow. |
+
+### Git Integrations (Optional)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GITEABOT_GIT_USER_CACHE_TTL` | `PT5M` | How long the account a Git integration's token authenticates as is cached. The bot commits under that account's display name and e-mail, so a change to either on the provider takes effect after at most this long. Accepts an ISO-8601 duration (`PT5M`) or a simple form such as `5m` or `30s`. |
 
 ### Review Context (Optional)
 
@@ -163,6 +260,8 @@ These variables control how the PR diff is split for review:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REVIEW_CHUNKING_MAX_DIFF_CHARS_PER_CHUNK` | `120000` | Maximum diff chars per review chunk. |
+| `REVIEW_COMMENT_FOOTER` | `*Agentic review by [AI Git Bot](https://gitbot.eu)*` | Footer of every published agentic-review comment (Markdown). Empty publishes reviews without a footer. |
+| `REVIEW_COMMENT_CLARIFICATION_FOOTER` | `*Agentic review follow-up by [AI Git Bot](https://gitbot.eu)*` | Footer of the answer to a follow-up question (Markdown). Empty publishes the answer without one. |
 | `REVIEW_CHUNKING_MAX_DIFF_CHUNKS` | `8` | Maximum number of diff chunks. |
 | `REVIEW_CHUNKING_RETRY_TRUNCATED_CHUNK_CHARS` | `60000` | Diff chunk size when retrying a truncated chunk. |
 
@@ -177,12 +276,14 @@ These variables control how the PR diff is split for review:
 
 ### AI Usage Audit (Optional)
 
-These variables control the optional raw request/response payload capture on the Usage page:
+These variables control the optional raw request/response payload capture on the Workflow runs page:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AI_USAGE_RAW_PAYLOADS_ENABLED` | `false` | Set to `true` to store raw AI request/response JSON in the audit log and show the **Details** column on the Usage page. |
-| `AI_USAGE_MAX_RAW_PAYLOAD_LENGTH` | `65535` | Maximum characters stored per raw payload. Longer payloads are truncated to this length (capped at the database column size). |
+| `AI_USAGE_RAW_PAYLOADS_ENABLED` | `false` | Set to `true` to store raw AI request/response JSON in the audit log and show **Raw request / response** in the details of an AI interaction on the Workflow runs page. |
+| `AI_USAGE_MAX_RAW_PAYLOAD_LENGTH` | `65535` | Maximum characters stored per raw payload. Longer payloads are truncated to this length. `0` stores payloads in full. Agent runs send the whole conversation with every request, so full payloads grow the database quickly. |
+
+Workflow runs are never deleted automatically; the only cleanup is **Clear all** on the Workflow runs page. With `AI_USAGE_MAX_RAW_PAYLOAD_LENGTH=0`, clear the log regularly (the bot logs a warning at startup when this combination is set), or keep a limit and raise it only while you investigate a run.
 
 ### Anthropic Extended Thinking (Optional)
 
@@ -199,11 +300,19 @@ default; requires a Claude 5.x model (`claude-fable-5`, `claude-opus-5`,
 | `ANTHROPIC_EXTENDED_THINKING_ENABLED` | `false` | Set to `true` to enable adaptive extended thinking for the Anthropic provider. |
 | `ANTHROPIC_EXTENDED_THINKING_EFFORT` | `high` | How often and how deeply the model thinks: `low`, `medium`, `high`, `xhigh`, or `max`. Higher efforts need larger max tokens. |
 
+### OpenAI-compatible request switches (Optional)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENAI_CHAT_TEMPLATE_KWARGS` |  | JSON object forwarded verbatim as `chat_template_kwargs` on every request of the **openai** provider (vLLM, llama.cpp's server, gateways). The server hands it to the model's chat template, so it overrides that server's own `--default-chat-template-kwargs` for this bot only. Keys and value types belong to the served model's template, e.g. `{"enable_thinking": true, "reasoning_effort": "low"}` (Qwen-style string effort), `{"reasoning_effort": 2}` (numeric effort) or `{"enable_thinking": false}`. Blank sends nothing and keeps the server default; malformed JSON fails at startup. |
+
 ### Security / Web UI Login (Optional)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GITEABOT_SECURITY_LOGIN_METHOD` | `native` | Authentication method: `native` (database-backed login form) or `oauth` (OAuth 2.0 / OIDC). |
+| `GITEABOT_SECURITY_REMEMBER_ME_VALIDITY` | `14d` | Lifetime of a **Remember me** login on the native login form (Spring `Duration`, e.g. `7d`). |
+| `GITEABOT_SECURITY_REMEMBER_ME_KEY` | *(random)* | Signing key for remember-me tokens; must be identical on all instances sharing one database. |
 | `GITEABOT_SECURITY_OAUTH_CLIENT_ID` |  | OAuth client ID. |
 | `GITEABOT_SECURITY_OAUTH_CLIENT_SECRET` |  | OAuth client secret. |
 | `GITEABOT_SECURITY_OAUTH_ISSUER_URI` |  | OIDC issuer URI. When set, Spring Security discovers endpoints automatically. |
@@ -246,14 +355,23 @@ If these columns were added manually, verify the following definitions on `ai_in
 | `openrouter_data_collection` | `VARCHAR(16)` | `'DENY'` |
 | `openrouter_zdr` | `BOOLEAN` | `FALSE` |
 
-### HTTP Client Timeouts (Optional)
+### HTTP Client Timeouts and Connections (Optional)
 
-These timeouts apply to all outbound HTTP clients, including AI providers and Git host APIs:
+These settings apply to all outbound HTTP clients, including AI providers and Git host APIs:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HTTP_CLIENT_CONNECT_TIMEOUT` | `10s` | Outbound HTTP connection timeout. |
 | `HTTP_CLIENT_READ_TIMEOUT` | `120s` | Outbound HTTP read timeout. |
+| `HTTP_CLIENT_MAX_CONNECTIONS` | `100` | Connections each AI or Git integration may hold open at the same time. Requests beyond that wait for a free connection. Keep it above the AI integrations' [parallel worker limit](USER_GUIDE.md#parallel-worker-limit). |
+
+### Concurrency (Optional)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `VIRTUAL_THREADS_ENABLED` | `true` | Runs webhook events, scheduled jobs and HTTP requests on virtual threads. `false` falls back to Spring Boot's thread pools, where events beyond the async pool's threads wait in a queue. See [Concurrency](USER_GUIDE.md#concurrency-virtual-threads). |
+
+With virtual threads, every webhook event starts its workflow right away. Unless the AI integrations have a [parallel worker limit](USER_GUIDE.md#parallel-worker-limit) (the default `0` means unlimited), nothing caps how many workflows run at the same time, and a burst of events is held back only by the database connection pool (10 connections by default) and the [`HTTP_CLIENT_MAX_CONNECTIONS`](#http-client-timeouts-and-connections-optional) of each integration. A workflow that waits more than 30 seconds for a database connection fails. Set a parallel worker limit on the AI integrations to keep bursts within what the database and the AI provider can take.
 
 ### Audit Retention (Optional)
 
@@ -261,6 +379,31 @@ These timeouts apply to all outbound HTTP clients, including AI providers and Gi
 |----------|---------|-------------|
 | `AUDIT_RETENTION` | `P90D` | ISO-8601 duration after which audit events are deleted. |
 | `AUDIT_GC_CRON` | `0 23 4 * * *` | Cron expression for the audit retention garbage collector. |
+
+### Agentic Review Feedback and Lessons (Optional)
+
+Instance-wide limits for the learning features of agentic reviews: the evidence snapshot kept when a workflow configuration enables feedback collection, and the curated lessons a review receives when it sets `learningMode` to `CURATED`. Workflow settings cannot raise them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LEARNING_SNAPSHOT_MAX_CHARS` | `200000` | Characters kept per review snapshot (the task, diff and prompt a review was produced from). The diff and the system prompt get half each; content beyond that is dropped and the snapshot is marked incomplete, never silently shortened. Values below `1024` are raised to `1024`. |
+| `LEARNING_SNAPSHOT_RETENTION_DAYS` | `90` | Days review snapshots are kept (minimum `1`). Only the bulky snapshot expires; reviews, findings, feedback and lessons are kept. |
+| `LEARNING_SNAPSHOT_GC_CRON` | `0 53 3 * * *` | Cron expression for the snapshot garbage collector. |
+| `LEARNING_LESSON_RECHECK_DAYS` | `180` | Days after which a lesson revision is due for a maintainer's recheck (minimum `1`). The date is set when a revision is written, so a change applies to new revisions only. An active lesson past its recheck date is no longer supplied to reviews until it is revised. |
+| `LEARNING_CONTEXT_MAX_LESSONS` | `5` | Maximum number of lessons supplied to one agentic review or follow-up. Values above `20` are capped at `20`; `0` supplies none. |
+| `LEARNING_CONTEXT_MAX_TOKENS` | `1000` | Token allowance (estimated at 4 characters per token) for the guidance block of one review. It never exceeds a twentieth of the AI integration's context window, and values above `8000` are capped at `8000`. A lesson that does not fit is left out whole, never shortened. |
+
+See [Lessons for agentic reviews](WORKFLOW_LESSONS.md#what-a-review-receives) for how lessons are selected.
+
+### Review quality (Optional)
+
+Settings of the admin panel's [Review quality page](USER_GUIDE.md#review-quality). The cost assumptions are edited on the page itself; token prices are set per AI integration.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REVIEW_QUALITY_AUTHOR_METRICS` | `false` | Show figures per pull-request author on the **Authors** tab. Meant for coaching and onboarding; the table is sorted by name and never ranked. |
+| `REVIEW_QUALITY_MIN_SAMPLE` | `10` | Smallest number of items a rate is computed from; below it the page shows "–". Values below `1` are raised to `1`, values above `1000` capped at `1000`. |
+| `REVIEW_QUALITY_AUTHOR_MIN_PRS` | `5` | Authors with fewer reviewed pull requests in the period are grouped as *others* (minimum `1`). |
 
 ## Configuration via Web UI
 
@@ -276,6 +419,7 @@ All AI provider and Git configuration is managed through the web interface:
    - **GitHub**: github.com or GitHub Enterprise Server — see [GitHub Setup](GITHUB_SETUP.md)
    - **GitLab**: gitlab.com or self-managed GitLab — see [GitLab Setup](GITLAB_SETUP.md)
    - **Bitbucket Cloud**: bitbucket.org — see [Bitbucket Setup](BITBUCKET_SETUP.md)
+   - **Azure DevOps**: dev.azure.com or Azure DevOps Server (collection in the URL is optional) — see [Azure DevOps Setup](AZURE_DEVOPS_SETUP.md)
    - Tokens are encrypted at rest when `APP_ENCRYPTION_KEY` is configured
 
 3. **Bots**: Create bots that combine an AI integration with a Git integration
@@ -283,6 +427,7 @@ All AI provider and Git configuration is managed through the web interface:
    - Select a system prompt entry per bot
    - Enable/disable coding-agent issue implementation per coding bot
    - Choose **Writer bot** when you want issue drafting instead of code changes
+   - Set a **User Whitelist** on every bot that serves public repositories. With the whitelist left blank, anyone who can open a pull request or comment can make the bot spend AI tokens (PR reviews, `@`-mentions, "review again" requests, inline comments, slash commands) and direct the coding agent on the pull requests it opened — see [Per-Bot User Whitelist](USER_GUIDE.md#per-bot-user-whitelist-token-spend-guard)
 
 ## System Prompts
 
@@ -303,14 +448,65 @@ After upgrade, edit or clone prompt entries in the UI instead of editing bot pro
 
 The Dockerfile uses a **multi-stage build**:
 
-1. **Build stage** (`eclipse-temurin:21-jdk-alpine`): Compiles the application with Maven
-2. **Runtime stage** (`eclipse-temurin:21-jre-noble`): Runs the JAR as a non-root user
+1. **Build stage** (`eclipse-temurin:25-jdk-alpine`): Compiles the application with Maven
+2. **Runtime stage** (`eclipse-temurin:25-jre-noble`): Runs the JAR as a non-root user
 
 Key features:
 - Maven dependency layer caching for fast rebuilds
 - Non-root `appuser` for security
+- A pool of lower-privileged accounts (`execute-code-10001` … `10016`) the
+  `execute-code` program runs as — one per execution, so it can read neither
+  `appuser`'s files nor the JVM's start-time environment, and cannot reach a
+  concurrent run, which one sandbox account for all of them would allow
+- No capability on any binary, the `java` binary included
 - Health check via `/actuator/health` (interval: 30s, start period: 30s)
 - JVM tuning: `UseContainerSupport` and `MaxRAMPercentage=75.0`
+
+The image runs `docker/install-execute-code-sandbox.sh` at build time. It creates
+the pool accounts, writes the pool file the JVM allocates slots from
+(`/etc/execute-code/sandbox-slots`), and writes a single sudo rule —
+`appuser ALL=(execute-code-10001,…) NOPASSWD: ALL`, with no `(root)` and no
+`(ALL)` runas, so the service can become a sandbox slot and nothing else —
+checked with `visudo` before it is installed. sudo is the only switch that can be
+restricted to named targets: a copy of `setpriv` carrying `CAP_SETUID` is one
+`--reuid=0` away from root for whoever can exec it, and `appuser` is the account
+that runs repository-supplied build scripts and plugins.
+
+Nothing carries a capability, `java` in particular. A binary with file
+capabilities runs in secure-execution mode (`AT_SECURE`), where the loader ignores
+`$ORIGIN` in `RUNPATH` and `LD_LIBRARY_PATH`, so the JDK launcher stops finding
+`libjli.so` and the image does not start. None is needed either: the timeout's
+process-group kill cannot reach a program that has a uid of its own — sudo hands it
+a pty, hence a session of its own — so the run is stopped the way the rule allows,
+as the slot and by uid (`sudo -u <slot> kill -KILL -- -1`).
+
+The pool path and the sudo path are the defaults in `application.properties`
+(`agent.code-execution.sandbox-slots` / `-sudo-binary`, overridable through
+`AGENT_CODE_EXECUTION_SANDBOX_SLOTS` / `AGENT_CODE_EXECUTION_SUDO` and wired into
+`docker-compose.yml`), so the image needs no environment variable to be sandboxed.
+A pool that is missing or unusable — no sudo, a slot sudo will not switch to —
+makes `execute-code` fail closed rather than running the program as `appuser`; set
+`AGENT_CODE_EXECUTION_SANDBOX_SLOTS=` to opt out explicitly instead.
+
+A deployment that hardens its container with `security_opt: no-new-privileges`
+stops `execute-code` from working at all: the entire switch is `sudo`, which is a
+`setuid` root binary, and `no-new-privileges` makes the kernel refuse to grant it
+that privilege, so the invocation fails. The failure is fail-closed — the run
+reports a sandbox failure and no program runs — so either drop that flag or leave
+`execute-code` unselected on such a deployment. The shipped `docker-compose.yml`
+does not set it.
+
+A run outside the image — a local `mvn spring-boot:run`, say — provisions the same
+thing with the image's own script:
+
+```bash
+sudo ./docker/install-execute-code-sandbox.sh "$(id -un)"
+```
+
+It needs `sudo` installed, and the JVM has to be a member of every slot's group,
+so start it in a fresh session (`sudo -u`, a new login; a running shell keeps the
+groups it started with). The workspace is handed over to the slot with `chgrp`,
+which is a membership check for exactly that reason.
 
 ### Architectures
 
@@ -394,7 +590,7 @@ Included metrics:
 | `giteabot_findings` | gauge | Total findings posted (v1: one per completed review) |
 | `giteabot_ai_usage_input_tokens{integration}` | gauge | Total input tokens per AI integration |
 | `giteabot_ai_usage_output_tokens{integration}` | gauge | Total output tokens per AI integration |
-| `giteabot_ai_errors` | gauge | Total AI provider errors |
+| `giteabot_ai_errors` | gauge | Total failed AI calls: the last failed attempt of a round (a failed attempt a retry recovered from does not count) |
 | `giteabot_audit_tool_calls` | gauge | Total tool calls recorded in the audit trail |
 | `giteabot_agent_sessions{status}` | gauge | Coding-agent sessions per status — terminal statuses (`answered`, `failed`, `completed`, …) only grow, so alert on `answered` to catch runs that answered instead of changing code |
 | `prworkflow.run_total` | counter | PR workflow runs by workflow and status |
@@ -402,7 +598,6 @@ Included metrics:
 | `agent.tool_calls_total{provider}` | counter | Individual tool-call invocations per provider |
 | `agent.tool_call.mode_total{mode,provider}` | counter | Tool-call mode distribution |
 | `agent.tool_call.latency_seconds` | timer | Tool-call latencies |
-| `agent.tool_call.parse_failures_total` | counter | Tool-call parse failures |
 | `agent.critic.outcome_total{outcome}` | counter | Critic/reflection outcomes |
 
 Labels are deliberately low-cardinality: `integration`, `provider`, `mode`, and `outcome`. Repository names, PR numbers, session IDs, branch names, and error messages are never used as labels.

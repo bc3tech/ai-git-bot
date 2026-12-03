@@ -2,11 +2,16 @@ package org.remus.giteabot.prworkflow.e2e.tools;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.prworkflow.e2e.E2eTestFramework;
-import org.remus.giteabot.prworkflow.e2e.PrTestCase;
+import org.remus.giteabot.ai.ToolCallAudit;
+import org.remus.giteabot.prworkflow.WorkflowToolArguments;
 import org.remus.giteabot.prworkflow.e2e.PrTestCaseRepository;
-import org.remus.giteabot.prworkflow.e2e.PrTestCaseStatus;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestCase;
+import org.remus.giteabot.prworkflow.e2e.model.E2eTestFramework;
+import org.remus.giteabot.prworkflow.e2e.model.PrTestCaseStatus;
 import org.remus.giteabot.prworkflow.e2e.workspace.PrTestWorkspaceManager;
+import org.remus.giteabot.util.TextSupport;
+import org.remus.giteabot.util.UrlRedaction;
+import org.remus.giteabot.util.WorkspacePaths;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -44,7 +49,7 @@ import java.util.Optional;
  * </ul>
  *
  * <p>All tools are workspace-sandboxed via
- * {@link PrTestWorkspaceManager#resolveInsideWorkspace(Path, String)} — path
+ * {@link WorkspacePaths#resolveInsideWorkspace(Path, String)} — path
  * traversal, absolute paths and symlinks are rejected with a clear textual
  * error that is returned to the agent as the tool result.</p>
  *
@@ -81,6 +86,12 @@ public class PrWorkflowToolExecutor {
      * agent unchanged.
      */
     public String execute(String toolName, Map<String, Object> args, PrWorkflowToolContext ctx) {
+        return ToolCallAudit.record(ToolCallAudit.BUILT_IN, toolName != null ? toolName : "unknown",
+                UrlRedaction.redactAll(ToolCallAudit.json(args)),
+                () -> dispatch(toolName, args, ctx), ToolCallAudit::errorOfTextResult);
+    }
+
+    private String dispatch(String toolName, Map<String, Object> args, PrWorkflowToolContext ctx) {
         if (toolName == null) {
             return "ERROR: tool name is null";
         }
@@ -108,8 +119,8 @@ public class PrWorkflowToolExecutor {
     // ----------------------------------------------------------------- pr-test-write
 
     String prTestWrite(Map<String, Object> args, PrWorkflowToolContext ctx) {
-        String path = requireString(args, "path");
-        String content = requireString(args, "content");
+        String path = WorkflowToolArguments.requireString(args, "path");
+        String content = WorkflowToolArguments.requireString(args, "content");
         String title = optString(args, "title");
 
         // Only allow writes under the framework's tests directory. The
@@ -129,7 +140,7 @@ public class PrWorkflowToolExecutor {
                     + allowedPrefix + "' — the AI may only write test files, not configs";
         }
 
-        Path target = workspaceManager.resolveInsideWorkspace(ctx.workspace(), path);
+        Path target = WorkspacePaths.resolveInsideWorkspace(ctx.workspace(), path);
         try {
             Files.createDirectories(target.getParent());
             Files.writeString(target, content, StandardCharsets.UTF_8);
@@ -164,7 +175,7 @@ public class PrWorkflowToolExecutor {
     // ----------------------------------------------------------------- pr-test-run
 
     String prTestRun(Map<String, Object> args, PrWorkflowToolContext ctx) {
-        String frameworkArg = requireString(args, "framework");
+        String frameworkArg = WorkflowToolArguments.requireString(args, "framework");
         E2eTestFramework framework;
         try {
             framework = E2eTestFramework.fromKey(frameworkArg);
@@ -362,17 +373,15 @@ public class PrWorkflowToolExecutor {
                 if (!seenSpecFiles.contains(relativePath)) {
                     seenSpecFiles.add(relativePath);
                 }
-                Optional<PrTestCase> caseOpt = findCaseByReportPath(ctx, relativePath);
-                if (caseOpt.isPresent()) {
-                    PrTestCase pc = caseOpt.get();
+                updated += findCaseByReportPath(ctx, relativePath).map(pc -> {
                     PlaywrightSpecOutcome rollup = rollupSpecs(e.getValue());
                     pc.setLastStatus(rollup.status());
                     pc.setLastRunAt(now);
                     pc.setLastDurationMs(rollup.durationMs());
-                    pc.setLastLog(truncate(rollup.log(), 8 * 1024));
+                    pc.setLastLog(TextSupport.truncate(rollup.log(), 8 * 1024, "\n…(truncated)"));
                     caseRepository.save(pc);
-                    updated++;
-                }
+                    return 1;
+                }).orElse(0);
             }
         }
         JsonNode nested = suite.get("suites");
@@ -488,11 +497,6 @@ public class PrWorkflowToolExecutor {
         return null;
     }
 
-    private static String truncate(String s, int max) {
-        if (s == null) return null;
-        return s.length() <= max ? s : s.substring(0, max) + "\n…(truncated)";
-    }
-
     // ----------------------------------------------------------------- preview-url
 
     String previewUrl(PrWorkflowToolContext ctx) {
@@ -538,9 +542,9 @@ public class PrWorkflowToolExecutor {
     // ----------------------------------------------------------------- attach-artifact
 
     String attachArtifact(Map<String, Object> args, PrWorkflowToolContext ctx) {
-        String path = requireString(args, "path");
+        String path = WorkflowToolArguments.requireString(args, "path");
         String title = optString(args, "title");
-        Path target = workspaceManager.resolveInsideWorkspace(ctx.workspace(), path);
+        Path target = WorkspacePaths.resolveInsideWorkspace(ctx.workspace(), path);
         if (!Files.isRegularFile(target)) {
             throw new IllegalArgumentException("Artifact '" + path + "' does not exist or is not a regular file");
         }
@@ -577,20 +581,6 @@ public class PrWorkflowToolExecutor {
         }
         String fallback = URLConnection.guessContentTypeFromName(displayName);
         return fallback;
-    }
-
-    // ----------------------------------------------------------------- arg helpers
-
-    private static String requireString(Map<String, Object> args, String key) {
-        Object raw = args.get(key);
-        if (raw == null) {
-            throw new IllegalArgumentException("Missing required argument '" + key + "'");
-        }
-        String value = raw.toString();
-        if (value.isEmpty()) {
-            throw new IllegalArgumentException("Required argument '" + key + "' must not be empty");
-        }
-        return value;
     }
 
     private static String optString(Map<String, Object> args, String key) {

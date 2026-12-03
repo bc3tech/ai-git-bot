@@ -1,40 +1,31 @@
 package org.remus.giteabot.ai.ollama;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
-import org.apache.hc.client5.http.impl.classic.HttpClients;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.remus.giteabot.agent.loop.AgentRunContext;
 import org.remus.giteabot.agent.loop.StepDecision;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
-import org.remus.giteabot.agent.validation.ToolResult;
+import org.remus.giteabot.agent.tools.ToolCatalog;
+import org.remus.giteabot.agent.tools.model.ToolResult;
 import org.remus.giteabot.ai.AiAuditRecorder;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
-import org.remus.giteabot.ai.ToolDescriptor;
+import org.remus.giteabot.ai.StubHttpServer;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
+import org.remus.giteabot.config.AgentConfigProperties;
 import org.remus.giteabot.config.AiUsageProperties;
 import org.remus.giteabot.prworkflow.agentreview.ReviewAgentStrategy;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -47,51 +38,26 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.ai.StubHttpServer.drain;
 
 /**
  * Streaming merge behaviour of {@link OllamaClient}: it now sends
  * {@code stream:true} to {@code /api/chat} and reassembles the NDJSON chunks
  * into a single {@link OllamaResponse}. These tests drive the real client
- * against a JDK {@link HttpServer} stub that emits the same chunk sequences a
+ * against a JDK HTTP server stub ({@link StubHttpServer}) that emits the same chunk sequences a
  * live Ollama server produces.
  */
 class OllamaClientStreamingTest {
 
-    private HttpServer server;
-
-    @BeforeEach
-    void setUp() throws IOException {
-        server = HttpServer.create(new InetSocketAddress(0), 0);
-        server.setExecutor(Executors.newCachedThreadPool());
-    }
-
-    @AfterEach
-    void tearDown() {
-        if (server != null) {
-            server.stop(0);
-        }
-    }
+    @RegisterExtension
+    final StubHttpServer server = new StubHttpServer();
 
     // -----------------------------------------------------------------
     // helpers
     // -----------------------------------------------------------------
 
-    private static RestClient timedClient(int port, long readTimeoutMillis) {
-        RequestConfig cfg = RequestConfig.custom()
-                .setConnectTimeout(2, TimeUnit.SECONDS)
-                .setConnectionRequestTimeout(2, TimeUnit.SECONDS)
-                .setResponseTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
-                .build();
-        CloseableHttpClient hc = HttpClients.custom().setDefaultRequestConfig(cfg).build();
-        return RestClient.builder()
-                .baseUrl("http://localhost:" + port)
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(hc))
-                .defaultHeader("Content-Type", "application/json")
-                .build();
-    }
-
     private OllamaClient client() {
-        return new OllamaClient(timedClient(server.getAddress().getPort(), 5000),
+        return new OllamaClient(server.restClient(5000),
                 "test-model", 128, true);
     }
 
@@ -112,25 +78,16 @@ class OllamaClientStreamingTest {
             this.invocations++;
         }
 
-        @Override
-        public void recordError(Throwable error) {
-        }
     }
 
     private void attachRecorder(OllamaClient client, CapturingRecorder recorder) {
         client.setAuditRecorder(recorder);
     }
 
-    private static void drain(HttpExchange exchange) throws IOException {
-        try (InputStream in = exchange.getRequestBody()) {
-            in.readAllBytes();
-        }
-    }
-
     /** Emits the given NDJSON lines (one OllamaResponse per line) then closes. */
     private void emitNdjson(String... lines) {
         server.createContext("/api/chat", exchange -> {
-            try {
+            try (exchange) {
                 drain(exchange);
                 exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
                 exchange.sendResponseHeaders(200, 0); // chunked
@@ -142,8 +99,6 @@ class OllamaClientStreamingTest {
                 }
             } catch (IOException e) {
                 // best effort
-            } finally {
-                exchange.close();
             }
         });
         server.start();
@@ -234,9 +189,9 @@ class OllamaClientStreamingTest {
         AgentToolRouter router = mock(AgentToolRouter.class);
         when(router.execute(eq(AgentToolRouter.Mode.REVIEW), any()))
                 .thenReturn(new ToolResult(true, 0, "class Example {}", ""));
-        ReviewAgentStrategy strategy = new ReviewAgentStrategy("sys", router, null, null,
-                Set.of("cat"), null, null, null, 1);
-        AgentRunContext context = new AgentRunContext(null, "owner", "repo", 1L, null, "main");
+        ReviewAgentStrategy strategy = new ReviewAgentStrategy("sys", router, new ToolCatalog(new AgentConfigProperties()),
+                null, Set.of("cat"), null, null, null, 1, 1, 1, null, null);
+        AgentRunContext context = AgentRunContext.forIssue(null, "owner", "repo", 1L, null, "main");
 
         StepDecision decision = strategy.step(context, turn, 1);
 
@@ -310,9 +265,9 @@ class OllamaClientStreamingTest {
 
     private static void assertReviewRejected(ChatTurn turn) {
         AgentToolRouter router = mock(AgentToolRouter.class);
-        ReviewAgentStrategy strategy = new ReviewAgentStrategy("sys", router, null, null,
-                Set.of(), null, null, null, 1);
-        AgentRunContext context = new AgentRunContext(null, "owner", "repo", 1L, null, "main");
+        ReviewAgentStrategy strategy = new ReviewAgentStrategy("sys", router, new ToolCatalog(new AgentConfigProperties()),
+                null, Set.of(), null, null, null, 1, 1, 1, null, null);
+        AgentRunContext context = AgentRunContext.forIssue(null, "owner", "repo", 1L, null, "main");
 
         StepDecision.Finish decision = assertInstanceOf(StepDecision.Finish.class, strategy.step(context, turn, 1));
 

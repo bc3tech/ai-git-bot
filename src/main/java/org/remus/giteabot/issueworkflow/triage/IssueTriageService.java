@@ -3,37 +3,40 @@ package org.remus.giteabot.issueworkflow.triage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.admin.AiClientFactory;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.agent.codeexecution.PythonExecutionService;
 import org.remus.giteabot.agent.issueimpl.AiResponseParser;
 import org.remus.giteabot.agent.loop.AgentBudget;
 import org.remus.giteabot.agent.loop.AgentLoop;
 import org.remus.giteabot.agent.loop.AgentRunContext;
 import org.remus.giteabot.agent.loop.LoopOutcome;
 import org.remus.giteabot.agent.loop.ToolingMode;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
+import org.remus.giteabot.agent.session.entity.AgentSession;
 import org.remus.giteabot.agent.shared.BranchRefs;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.shared.SystemPromptAssembler;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.agent.tools.model.ToolRole;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.agent.writerimpl.WriterPromptBuilder;
 import org.remus.giteabot.ai.AiClient;
 import org.remus.giteabot.config.AgentConfigProperties;
-import org.remus.giteabot.gitea.model.WebhookPayload;
+import org.remus.giteabot.event.model.WebhookPayload;
 import org.remus.giteabot.mcp.McpOrchestrationService;
 import org.remus.giteabot.mcp.McpToolCatalog;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClientResponseException;
 
-import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -49,7 +52,7 @@ import java.util.Set;
  * decision, so the loop runs on a transient {@link AgentSession} (never
  * persisted) and the workspace is cleaned up afterwards. Context gathering is
  * read-only — the {@link TriageAgentStrategy} advertises the
- * {@link ToolCatalog.Role#WRITER} tool surface through
+ * {@link ToolRole#WRITER} tool surface through
  * {@link AgentToolRouter.Mode#WRITER}, which never reaches a file-mutation,
  * build/validation or git-write tool. The only writes are the issue comment
  * and the final assignment.</p>
@@ -112,7 +115,7 @@ public class IssueTriageService {
             """;
 
     private final AiClientFactory aiClientFactory;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final AgentSessionService sessionService;
     private final ToolExecutionService toolExecutionService;
     private final ToolCatalog toolCatalog;
@@ -121,6 +124,7 @@ public class IssueTriageService {
     private final McpToolSelectionService mcpToolSelectionService;
     private final BotToolSelectionService botToolSelectionService;
     private final AgentConfigProperties agentConfig;
+    private final PythonExecutionService pythonExecution;
 
     private final WriterPromptBuilder promptBuilder = new WriterPromptBuilder();
     private final SystemPromptAssembler systemPromptAssembler = new SystemPromptAssembler();
@@ -148,35 +152,30 @@ public class IssueTriageService {
         Set<String> allowed = allowedAssignees(params);
         String configuredPrompt = configuredPrompt(params);
         AiClient aiClient = aiClientFactory.getClient(bot.getAiIntegration());
-        RepositoryApiClient repoClient = giteaClientFactory.getApiClient(bot.getGitIntegration());
+        RepositoryPlatform platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
+        RepositoryApiClient repoClient = platform.getClient();
 
         String issueRef = BranchRefs.normalize(issue.getRef());
         String baseBranch = issueRef != null && !issueRef.isBlank()
                 ? issueRef : repoClient.getDefaultBranch(owner, repo);
 
-        Path workspaceDir = null;
-        try {
-            WorkspaceResult wsResult = workspaceService.prepareWorkspace(
-                    repoClient, owner, repo, baseBranch, null);
-            if (!wsResult.success()) {
-                postErrorComment(repoClient, owner, repo, issue.getNumber(),
-                        "Issue triage failed: could not prepare the read-only repository context ("
-                                + wsResult.error() + "). No assignment was made.");
-                throw new TriageRoutingException(
-                        "Issue triage could not prepare the workspace: " + wsResult.error());
-            }
-            workspaceDir = wsResult.workspacePath();
-
+        WorkspaceResult wsResult = workspaceService.prepareWorkspace(
+                platform, owner, repo, baseBranch, null);
+        if (!wsResult.success()) {
+            postErrorComment(repoClient, owner, repo, issue.getNumber(),
+                    "Issue triage failed: could not prepare the read-only repository context ("
+                            + wsResult.error() + "). No assignment was made.");
+            throw new TriageRoutingException(
+                    "Issue triage could not prepare the workspace: " + wsResult.error());
+        }
+        try (Workspace workspace = wsResult.workspace()) {
             RoutingDecision decision = runTriageLoop(bot, issue, owner, repo, baseBranch,
-                    workspaceDir, aiClient, repoClient, configuredPrompt, allowed);
+                    workspace, aiClient, repoClient, configuredPrompt, allowed,
+                    platform.getUser(owner).username());
 
             log.info("[Bot '{}'] Triage routed issue #{} to '{}': {}", bot.getName(), issue.getNumber(),
                     decision.assignee(), decision.reason());
             executeDecision(repoClient, owner, repo, issue.getNumber(), decision);
-        } finally {
-            if (workspaceDir != null) {
-                workspaceService.cleanupWorkspace(workspaceDir);
-            }
         }
     }
 
@@ -186,9 +185,10 @@ public class IssueTriageService {
      * plus {@link TriageRoutingException}.
      */
     private RoutingDecision runTriageLoop(Bot bot, WebhookPayload.Issue issue, String owner, String repo,
-                                          String baseBranch, Path workspaceDir,
+                                          String baseBranch, Workspace workspace,
                                           AiClient aiClient, RepositoryApiClient repoClient,
-                                          String configuredPrompt, Set<String> allowed) {
+                                          String configuredPrompt, Set<String> allowed,
+                                          String botUsername) {
         Set<String> allowedBuiltinTools = botToolSelectionService.allowedBuiltinTools(bot.getToolConfiguration());
         McpToolCatalog mcpToolCatalog = mcpToolSelectionService.filterCatalogForPrompt(
                 bot.getMcpConfiguration(),
@@ -196,7 +196,7 @@ public class IssueTriageService {
 
         ToolingMode mode = aiClient.supportsNativeTools() ? ToolingMode.NATIVE : ToolingMode.LEGACY;
         String systemPrompt = systemPromptAssembler.assemble(configuredPrompt, toolCatalog,
-                allowedBuiltinTools, mcpToolCatalog, mode, SystemPromptAssembler.PromptKind.WRITER_AGENT);
+                allowedBuiltinTools, mcpToolCatalog, mode, SystemPromptAssembler.PromptKind.TRIAGE_AGENT);
 
         String treeContext = promptBuilder.buildTreeContext(
                 repoClient.getRepositoryTree(owner, repo, baseBranch), maxInitialTreeFiles());
@@ -205,9 +205,9 @@ public class IssueTriageService {
 
         AgentToolRouter toolRouter = new AgentToolRouter(toolExecutionService, toolCatalog,
                 mcpOrchestrationService, bot.getMcpConfiguration(), mcpToolCatalog,
-                repoClient, allowedBuiltinTools);
+                repoClient, allowedBuiltinTools, pythonExecution);
         TriageAgentStrategy strategy = new TriageAgentStrategy(systemPrompt, toolRouter, toolCatalog,
-                mcpToolCatalog, allowedBuiltinTools, allowed, bot.getUsername(),
+                mcpToolCatalog, allowedBuiltinTools, allowed, botUsername,
                 new AiResponseParser(), new BranchSwitcher(toolExecutionService), maxToolRounds());
 
         // Mirror the writer: one extra iteration beyond the context-round limit so the model
@@ -220,8 +220,8 @@ public class IssueTriageService {
 
         AgentSession session = new AgentSession(owner, repo, issue.getNumber(), issue.getTitle());
         AgentLoop loop = new AgentLoop(aiClient, sessionService, budget);
-        AgentRunContext ctx = new AgentRunContext(session, owner, repo, issue.getNumber(),
-                workspaceDir, baseBranch);
+        AgentRunContext ctx = AgentRunContext.forIssue(session, owner, repo, issue.getNumber(),
+                workspace, baseBranch);
         LoopOutcome outcome = loop.run(ctx, userMessage, strategy);
 
         if (outcome.success() && outcome.payload() instanceof RoutingDecision decision) {

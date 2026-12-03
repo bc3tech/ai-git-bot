@@ -17,17 +17,18 @@ import org.remus.giteabot.agent.loop.ContextBudgetExceededException;
 import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionRepository;
 import org.remus.giteabot.agent.session.AgentSessionService;
+import org.remus.giteabot.agent.session.entity.AgentSession;
 import org.remus.giteabot.agent.shared.AgentJackson;
 import org.remus.giteabot.agent.shared.BranchSwitcher;
 import org.remus.giteabot.agent.tools.AgentToolRouter;
 import org.remus.giteabot.agent.tools.ToolCatalog;
-import org.remus.giteabot.agent.validation.ToolExecutionService;
-import org.remus.giteabot.agent.validation.ToolResult;
+import org.remus.giteabot.agent.tools.ToolExecutionService;
+import org.remus.giteabot.agent.validation.Workspace;
+import org.remus.giteabot.agent.tools.model.ToolResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolCall;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
 import org.remus.giteabot.ai.openai.OpenAiClient;
 import org.remus.giteabot.ai.openai.OpenAiFlavor;
 import org.remus.giteabot.config.AgentConfigProperties;
@@ -86,17 +87,18 @@ class ReviewAgentStrategyLegacyTest {
                 new AiResponseParser(),
                 new BranchSwitcher(toolExecutionService),
                 (owner, repo, ref, files) -> "FILE-CONTENT",
-                5);
+                5, 5, 5, null, null);
     }
 
     private AgentRunContext ctx() {
-        return new AgentRunContext(null, "octo", "repo", 1L, Path.of("/tmp/ws"), "main");
+        return AgentRunContext.forPullRequest(null, "octo", "repo", 1L,
+                Workspace.unmanaged(Path.of("/tmp/ws")), "main");
     }
 
     @Test
     void legacyBranchRequestGoesThroughReviewRouterWithoutSwitchingRevision() {
         when(toolRouter.execute(eq(AgentToolRouter.Mode.REVIEW), any()))
-                .thenReturn(new org.remus.giteabot.agent.validation.ToolResult(false, -1, "", "Denied"));
+                .thenReturn(new org.remus.giteabot.agent.tools.model.ToolResult(false, -1, "", "Denied"));
         var context = ctx();
         var decision = strategy().step(context,
                 "{\"runTools\":[{\"tool\":\"branch-switcher\",\"args\":[\"other\"]}]}", 1);
@@ -120,14 +122,15 @@ class ReviewAgentStrategyLegacyTest {
         server.expect(requestTo("https://provider.example/v1/chat/completions"))
                 .andExpect(jsonPath("$.tools").doesNotExist())
                 .andRespond(withSuccess(response.toString(), MediaType.APPLICATION_JSON));
-        AiClient client = new OpenAiClient(http.build(), "test-model", 32, false, OpenAiFlavor.STANDARD);
+        AiClient client = new OpenAiClient(http.build(), "test-model", 32, false, OpenAiFlavor.STANDARD, null);
         AiResponseParser parser = mock(AiResponseParser.class);
         ReviewAgentStrategy.FileFetcher fetcher = mock(ReviewAgentStrategy.FileFetcher.class);
         ReviewAgentStrategy strategy = new ReviewAgentStrategy("system", toolRouter,
                 new ToolCatalog(new AgentConfigProperties()), null, null, parser,
-                new BranchSwitcher(toolExecutionService), fetcher, 5);
+                new BranchSwitcher(toolExecutionService), fetcher, 5, 5, 5, null, null);
         AgentSession session = new AgentSession("octo", "repo", 1L, "Review example");
-        AgentRunContext context = new AgentRunContext(session, "octo", "repo", 1L, Path.of("/tmp/ws"), "main");
+        AgentRunContext context = AgentRunContext.forPullRequest(session, "octo", "repo", 1L,
+                Workspace.unmanaged(Path.of("/tmp/ws")), "main");
         AgentLoop loop = new AgentLoop(client, new AgentSessionService(mock(AgentSessionRepository.class)),
                 new AgentBudget(3, 2, 2, 32, 8_000, 120_000, 200_000, 0.7));
 
@@ -148,8 +151,8 @@ class ReviewAgentStrategyLegacyTest {
                                 List.of(), StopReason.END_TURN, 100, 12),
                         new ChatTurn("The change correctly handles missing values.", List.of(), StopReason.END_TURN, 120, 20));
         AgentSession session = new AgentSession("octo", "repo", 1L, "Review example");
-        AgentRunContext context = new AgentRunContext(session, "octo", "repo", 1L,
-                Path.of("/tmp/ws"), "main");
+        AgentRunContext context = AgentRunContext.forPullRequest(session, "octo", "repo", 1L,
+                Workspace.unmanaged(Path.of("/tmp/ws")), "main");
         AgentLoop loop = new AgentLoop(client, new AgentSessionService(mock(AgentSessionRepository.class)),
                 new AgentBudget(3, 2, 2, 4000, 8_000, 120_000, 200_000, 0.7));
 
@@ -176,6 +179,31 @@ class ReviewAgentStrategyLegacyTest {
         StepDecision.Continue cont = assertInstanceOf(StepDecision.Continue.class, decision);
         assertTrue(cont.nextUserMessage().contains("requested repository context"));
         assertTrue(cont.nextUserMessage().contains("tool output"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reportsContextExplorationInBothToolModes(boolean nativeMode) {
+        when(toolRouter.execute(any(), any())).thenReturn(new ToolResult(true, 0, "tool output", ""));
+        var activities = new java.util.ArrayList<AgentRunContext.ProgressUpdate>();
+        var context = ctx();
+        context.setProgressConsumer(activities::add);
+
+        if (nativeMode) {
+            var turn = new ChatTurn("Inspecting the change",
+                    List.of(new ToolCall("call-1", "cat",
+                            AgentJackson.mapper().createObjectNode().put("path", "README.md"))),
+                    StopReason.TOOL_USE, 100, 10);
+            assertInstanceOf(StepDecision.ContinueWithToolResults.class, strategy().step(context, turn, 2));
+            assertEquals(List.of(
+                    new AgentRunContext.ProgressUpdate(2, "inspected repository: cat", 1)), activities);
+        } else {
+            String request = "{\"requestTools\":[{\"tool\":\"cat\",\"args\":[\"README.md\"]}]}";
+            assertInstanceOf(StepDecision.Continue.class, strategy().stepLegacy(context, ChatTurn.text(request), 2));
+            assertEquals(List.of(
+                    new AgentRunContext.ProgressUpdate(2, "inspected repository: cat", 1)), activities);
+        }
+        verify(toolRouter).execute(eq(AgentToolRouter.Mode.REVIEW), any());
     }
 
     @Test

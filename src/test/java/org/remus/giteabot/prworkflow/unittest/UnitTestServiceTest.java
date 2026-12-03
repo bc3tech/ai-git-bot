@@ -1,28 +1,36 @@
 package org.remus.giteabot.prworkflow.unittest;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.PrWorkflowContext;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.prworkflow.WorkflowToolSurfaceFactory;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.prworkflow.unittest.agents.UnitTestAuthorAgent;
-import org.remus.giteabot.prworkflow.unittest.runner.UnitTestRunner;
-import org.remus.giteabot.prworkflow.unittest.runner.UnitTestOutcome;
 import org.remus.giteabot.prworkflow.unittest.coverage.CoverageResult;
+import org.remus.giteabot.prworkflow.unittest.entity.UnitTestSuite;
+import org.remus.giteabot.prworkflow.unittest.model.UnitTestFramework;
+import org.remus.giteabot.prworkflow.unittest.runner.UnitTestOutcome;
+import org.remus.giteabot.prworkflow.unittest.runner.UnitTestRunner;
 import org.remus.giteabot.repository.RepositoryApiClient;
-import org.remus.giteabot.systemsettings.SystemPrompt;
+import org.remus.giteabot.repository.RepositoryPlatform;
+import org.remus.giteabot.repository.TestPlatforms;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -30,6 +38,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.remus.giteabot.event.WebhookPayloads.pullRequestPayload;
 
 @ExtendWith(MockitoExtension.class)
 class UnitTestServiceTest {
@@ -38,11 +47,21 @@ class UnitTestServiceTest {
     @Mock private AiClient aiClient;
     @Mock private SystemPrompt systemPrompt;
     @Mock private WorkspaceService workspaceService;
+    private final Workspace managedWorkspace = org.mockito.Mockito.mock(Workspace.class);
     @Mock private FrameworkDetector frameworkDetector;
     @Mock private UnitTestAuthorAgent authorAgent;
     @Mock private UnitTestRunner runner;
     @Mock private UnitTestSuiteRepository suiteRepository;
-    @InjectMocks private UnitTestService service;
+    @Mock private WorkflowToolSurfaceFactory surfaceFactory;
+    private RepositoryPlatform platform;
+    private UnitTestService service;
+
+    @BeforeEach
+    void setUp() {
+        platform = TestPlatforms.of(repositoryClient);
+        service = new UnitTestService(platform, aiClient, systemPrompt, workspaceService, frameworkDetector,
+                authorAgent, runner, suiteRepository, surfaceFactory);
+    }
 
     @Test
     void generate_passesPrNumberForForkSafeCheckoutFallback() {
@@ -53,14 +72,14 @@ class UnitTestServiceTest {
                 context, null, 1, 1, SuiteLifecycleMode.EPHEMERAL);
         when(repositoryClient.getPullRequestDiff("acme", "repo", 42L)).thenReturn("diff");
         when(workspaceService.prepareWorkspace(
-                repositoryClient, "acme", "repo", "feature/test", 42L))
+                platform, "acme", "repo", "feature/test", 42L))
                 .thenReturn(WorkspaceResult.failure("stop"));
 
         UnitTestService.Result result = service.generate(request);
 
         assertThat(result.status()).isEqualTo(UnitTestService.Result.Status.FAILED);
         verify(workspaceService).prepareWorkspace(
-                repositoryClient, "acme", "repo", "feature/test", 42L);
+                platform, "acme", "repo", "feature/test", 42L);
     }
 
     @Test
@@ -71,15 +90,17 @@ class UnitTestServiceTest {
         UnitTestService.Request request = new UnitTestService.Request(
                 context, null, 1, 1, SuiteLifecycleMode.COMMIT_TO_PR);
         when(repositoryClient.getPullRequestDiff("acme", "repo", 42L)).thenReturn("diff");
-        when(workspaceService.prepareWritablePullRequestWorkspace(
-                repositoryClient, "acme", "repo", "feature/test", 42L))
+        when(workspaceService.preparePullRequestWorkspace(
+                platform, "acme", "repo", "feature/test", 42L,
+                PullRequestWorkspaceMode.PUSH_BACK))
                 .thenReturn(WorkspaceResult.failure("stop"));
 
         UnitTestService.Result result = service.generate(request);
 
         assertThat(result.status()).isEqualTo(UnitTestService.Result.Status.FAILED);
-        verify(workspaceService).prepareWritablePullRequestWorkspace(
-                repositoryClient, "acme", "repo", "feature/test", 42L);
+        verify(workspaceService).preparePullRequestWorkspace(
+                platform, "acme", "repo", "feature/test", 42L,
+                PullRequestWorkspaceMode.PUSH_BACK);
     }
 
     @Test
@@ -90,21 +111,22 @@ class UnitTestServiceTest {
         UnitTestService.Request request = new UnitTestService.Request(
                 context, UnitTestFramework.MAVEN, 1, 1, SuiteLifecycleMode.COMMIT_TO_PR);
         when(repositoryClient.getPullRequestDiff("acme", "repo", 42L)).thenReturn("diff");
-        when(workspaceService.prepareWritablePullRequestWorkspace(
-                repositoryClient, "acme", "repo", "feature/test", 42L))
-                .thenReturn(WorkspaceResult.success(workspace));
+        when(workspaceService.preparePullRequestWorkspace(
+                platform, "acme", "repo", "feature/test", 42L,
+                PullRequestWorkspaceMode.PUSH_BACK))
+                .thenReturn(WorkspaceResult.success(managedWorkspace));
+        when(managedWorkspace.path()).thenReturn(workspace);
         when(suiteRepository.save(any(UnitTestSuite.class))).thenAnswer(invocation -> {
             UnitTestSuite suite = invocation.getArgument(0);
             suite.setId(10L);
             return suite;
         });
-        when(authorAgent.write(any(), any(), anyString(), any(), eq(1)))
+        when(authorAgent.write(any(), any(), any(), anyString(), any(), eq(1)))
                 .thenReturn(new UnitTestAuthorAgent.Result(1, "written", false));
-        when(workspaceService.hasUncommittedChanges(workspace)).thenReturn(true);
-        when(workspaceService.listChangedFiles(workspace))
+        when(managedWorkspace.hasUncommittedChanges()).thenReturn(true);
+        when(managedWorkspace.listChangedFiles())
                 .thenReturn(List.of("src/test/java/GeneratedTest.java"));
-        when(workspaceService.commitAndPush(eq(workspace), eq("feature/test"), anyString(),
-                anyString(), anyString(), eq(false))).thenReturn(false);
+        when(managedWorkspace.commitAndPush(eq("feature/test"), anyString(), eq(false))).thenReturn(false);
         when(runner.run(any())).thenReturn(UnitTestOutcome.passed(
                 "all tests passed", 1, CoverageResult.unknown(), null));
         when(suiteRepository.findByIdWithCases(10L)).thenReturn(Optional.empty());
@@ -115,20 +137,46 @@ class UnitTestServiceTest {
         assertThat(result.summary()).contains("could not be committed");
     }
 
+    @Test
+    void parseChangedFiles_extractsPostImagePathsAndStripsBPrefix() {
+        String diff = """
+                diff --git a/src/main/java/Foo.java b/src/main/java/Foo.java
+                index 111..222 100644
+                --- a/src/main/java/Foo.java
+                +++ b/src/main/java/Foo.java
+                @@ -1 +1 @@
+                -old
+                +new
+                diff --git a/README.md b/README.md
+                --- a/README.md
+                +++ b/README.md
+                @@ -1 +1 @@
+                +doc
+                """;
+        Set<String> files = UnitTestService.parseChangedFiles(diff);
+        assertThat(files).containsExactly("src/main/java/Foo.java", "README.md");
+    }
+
+    @Test
+    void parseChangedFiles_skipsDeletedFiles() {
+        String diff = """
+                diff --git a/Gone.java b/Gone.java
+                --- a/Gone.java
+                +++ /dev/null
+                """;
+        assertThat(UnitTestService.parseChangedFiles(diff)).isEmpty();
+    }
+
+    @Test
+    void parseChangedFiles_handlesNullDiff() {
+        assertThat(UnitTestService.parseChangedFiles(null)).isEmpty();
+    }
+
     private static WebhookPayload payload() {
-        WebhookPayload.Owner owner = new WebhookPayload.Owner();
-        owner.setLogin("acme");
-        WebhookPayload.Repository repository = new WebhookPayload.Repository();
-        repository.setOwner(owner);
-        repository.setName("repo");
+        WebhookPayload payload = pullRequestPayload("acme", "repo", 42L);
         WebhookPayload.Head head = new WebhookPayload.Head();
         head.setRef("feature/test");
-        WebhookPayload.PullRequest pullRequest = new WebhookPayload.PullRequest();
-        pullRequest.setNumber(42L);
-        pullRequest.setHead(head);
-        WebhookPayload payload = new WebhookPayload();
-        payload.setRepository(repository);
-        payload.setPullRequest(pullRequest);
+        payload.getPullRequest().setHead(head);
         return payload;
     }
 }

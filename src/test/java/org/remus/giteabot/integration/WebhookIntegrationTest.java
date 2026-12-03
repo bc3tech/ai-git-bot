@@ -1,9 +1,13 @@
 package org.remus.giteabot.integration;
 
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
+import org.remus.giteabot.ai.model.AiProviderType;
 import org.junit.jupiter.api.*;
 import org.remus.giteabot.admin.*;
-import org.remus.giteabot.systemsettings.SystemPrompt;
 import org.remus.giteabot.systemsettings.SystemPromptService;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -89,6 +93,17 @@ class WebhookIntegrationTest {
     }
 
     private static void setupGiteaServer() {
+        // The account the token authenticates as: the webhook translator identifies the bot by it.
+        giteaServer.createContext("/api/v1/user", exchange -> {
+            byte[] response = """
+                    {"id": 42, "login": "ai_bot", "full_name": "AI Bot", "email": "ai_bot@example.com"}
+                    """.getBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(response);
+            }
+        });
         giteaServer.createContext("/api/v1/repos/", exchange -> {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
@@ -152,7 +167,7 @@ class WebhookIntegrationTest {
         // Set up integrations and bot in the DB
         AiIntegration ai = new AiIntegration();
         ai.setName("Test AI Integration");
-        ai.setProviderType("anthropic");
+        ai.setProviderType(AiProviderType.ANTHROPIC);
         ai.setApiUrl("http://localhost:" + anthropicPort);
         ai.setApiKey("test-api-key");
         ai.setApiVersion("2023-06-01");
@@ -162,14 +177,13 @@ class WebhookIntegrationTest {
 
         GitIntegration git = new GitIntegration();
         git.setName("Test Git Integration");
-        git.setProviderType(org.remus.giteabot.repository.RepositoryType.GITEA);
+        git.setProviderType(org.remus.giteabot.repository.model.RepositoryType.GITEA);
         git.setUrl("http://localhost:" + giteaPort);
         git.setToken("test-gitea-token");
         git = gitIntegrationService.save(git, false);
 
         Bot bot = new Bot();
         bot.setName("Integration Test Bot");
-        bot.setUsername("ai_bot");
         bot.setEnabled(true);
         bot.setAiIntegration(ai);
         bot.setGitIntegration(git);
@@ -182,6 +196,7 @@ class WebhookIntegrationTest {
         long startTime = System.currentTimeMillis();
         mockMvc.perform(post("/api/webhook/" + secret)
                         .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Gitea-Event", "pull_request")
                         .content(webhookPayload))
                 .andExpect(status().isOk())
                 .andExpect(content().string("review triggered"));
@@ -203,6 +218,7 @@ class WebhookIntegrationTest {
 
         mockMvc.perform(post("/api/webhook/nonexistent-secret-xyz")
                         .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Gitea-Event", "pull_request")
                         .content(webhookPayload))
                 .andExpect(status().isNotFound());
     }
@@ -211,7 +227,7 @@ class WebhookIntegrationTest {
     void perBotWebhook_closedPR_closesSession() throws Exception {
         AiIntegration ai = new AiIntegration();
         ai.setName("AI Close Test");
-        ai.setProviderType("anthropic");
+        ai.setProviderType(AiProviderType.ANTHROPIC);
         ai.setApiUrl("http://localhost:" + anthropicPort);
         ai.setApiKey("test-api-key");
         ai.setApiVersion("2023-06-01");
@@ -221,14 +237,13 @@ class WebhookIntegrationTest {
 
         GitIntegration git = new GitIntegration();
         git.setName("Git Close Test");
-        git.setProviderType(org.remus.giteabot.repository.RepositoryType.GITEA);
+        git.setProviderType(org.remus.giteabot.repository.model.RepositoryType.GITEA);
         git.setUrl("http://localhost:" + giteaPort);
         git.setToken("test-token");
         git = gitIntegrationService.save(git, false);
 
         Bot bot = new Bot();
         bot.setName("Close Test Bot");
-        bot.setUsername("ai_bot");
         bot.setEnabled(true);
         bot.setAiIntegration(ai);
         bot.setGitIntegration(git);
@@ -239,6 +254,7 @@ class WebhookIntegrationTest {
 
         mockMvc.perform(post("/api/webhook/" + bot.getWebhookSecret())
                         .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Gitea-Event", "pull_request")
                         .content(webhookPayload))
                 .andExpect(status().isOk())
                 .andExpect(content().string("session closed"));
@@ -256,7 +272,7 @@ class WebhookIntegrationTest {
                         "body": "This PR adds JWT-based authentication.",
                         "state": "open",
                         "user": {"login": "testowner"},
-                        "requested_reviewers": [{"login": "ai_bot"}],
+                        "requested_reviewers": [{"id": 42, "login": "ai_bot"}],
                         "head": {"ref": "feature/auth", "sha": "abc123"},
                         "base": {"ref": "main", "sha": "def456"}
                     },

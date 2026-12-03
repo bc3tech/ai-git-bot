@@ -2,19 +2,22 @@ package org.remus.giteabot.admin;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.prworkflow.config.DeploymentTarget;
+import org.remus.giteabot.admin.entity.AiIntegration;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.admin.entity.GitIntegration;
 import org.remus.giteabot.prworkflow.config.DeploymentTargetService;
-import org.remus.giteabot.prworkflow.config.WorkflowConfiguration;
-import org.remus.giteabot.prworkflow.config.WorkflowConfigurationKind;
 import org.remus.giteabot.prworkflow.config.WorkflowConfigurationService;
-import org.remus.giteabot.systemsettings.BotToolConfiguration;
+import org.remus.giteabot.prworkflow.config.entity.DeploymentTarget;
+import org.remus.giteabot.prworkflow.config.entity.WorkflowConfiguration;
+import org.remus.giteabot.prworkflow.config.model.WorkflowConfigurationKind;
 import org.remus.giteabot.systemsettings.BotToolConfigurationService;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
-import org.remus.giteabot.systemsettings.McpConfiguration;
 import org.remus.giteabot.systemsettings.McpConfigurationService;
 import org.remus.giteabot.systemsettings.McpToolSelectionService;
-import org.remus.giteabot.systemsettings.SystemPrompt;
 import org.remus.giteabot.systemsettings.SystemPromptService;
+import org.remus.giteabot.systemsettings.entity.BotToolConfiguration;
+import org.remus.giteabot.systemsettings.entity.McpConfiguration;
+import org.remus.giteabot.systemsettings.entity.SystemPrompt;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -48,12 +51,15 @@ public class BotController {
     private final BotToolSelectionService botToolSelectionService;
     private final WorkflowConfigurationService workflowConfigurationService;
     private final DeploymentTargetService deploymentTargetService;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final MessageSource messageSource;
 
     @GetMapping
     public String list(Model model) {
         List<Bot> bots = botService.findAll();
         model.addAttribute("bots", bots);
+        model.addAttribute("gitUsernames",
+                repositoryPlatformFactory.findCachedUsernames(bots.stream().map(Bot::getGitIntegration).toList()));
         model.addAttribute("activeNav", "bots");
         return "bots/list";
     }
@@ -157,7 +163,9 @@ public class BotController {
     private void addFormAttributes(Model model) {
         List<SystemPrompt> systemPrompts = systemPromptService.findAll();
         model.addAttribute("aiIntegrations", aiIntegrationService.findAll());
-        model.addAttribute("gitIntegrations", gitIntegrationService.findAll());
+        List<GitIntegration> gitIntegrations = gitIntegrationService.findAll();
+        model.addAttribute("gitIntegrations", gitIntegrations);
+        model.addAttribute("gitUsernames", repositoryPlatformFactory.findCachedUsernames(gitIntegrations));
         // Defaults so the missing-integration modal expression is null-safe on the
         // edit form and the save-error re-render; newForm() overrides these.
         model.addAttribute("missingAiIntegration", false);

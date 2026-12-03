@@ -6,7 +6,7 @@ We welcome contributions to AI-Git-Bot! This document provides guidelines and in
 
 ### Prerequisites
 
-- Java 21 or later
+- Java 25 or later
 - Maven 3.9+
 - A Git hosting platform for integration testing (Gitea or GitHub)
 - An AI provider API key (Anthropic, OpenAI) or local setup (Ollama, llama.cpp)
@@ -110,23 +110,32 @@ src/main/java/org/remus/giteabot/
 ├── ai/              # AI provider abstraction and implementations (anthropic, google, llamacpp, ollama, openai)
 ├── ausage/          # AI usage tracking
 ├── audit/           # Audit trail
-├── bitbucket/       # Bitbucket integration
 ├── config/          # Configuration classes and prompt service
 ├── eventhook/       # Event hook handling
-├── gitea/           # Gitea webhook controller, API client, and models
-├── github/          # GitHub webhook controller, API client, and models
-├── gitlab/          # GitLab integration
 ├── issueworkflow/   # Issue workflows (coding, writer)
 ├── mcp/             # MCP server handling
 ├── metrics/         # Metrics and monitoring
 ├── prworkflow/      # PR workflows (agentreview, config, deployment, e2e, i18n, readmesync, review, unittest)
-├── repository/      # Repository provider abstraction and metadata
-├── review/          # Code review orchestration and enrichment
+├── repository/      # Repository provider abstraction and metadata, plus one subpackage per provider
+│                    #   (azuredevops, bitbucket, gitea, github, gitlab: webhook translator, API client, models)
+├── review/          # Structured review results shared by agentic review, learning and review quality
 ├── session/         # Session management and persistence
 ├── systemsettings/  # System-wide settings
 ├── util/            # Shared utilities
 └── webhook/         # Webhook handling
 ```
+
+Within a feature package, the data types live in two subpackages: `entity` holds the JPA entities
+and nothing else (e.g. `admin.entity.Bot`); `model` holds the other data types — the enums the
+entities persist and the DTOs/business objects the services pass around (records, view rows,
+filter forms, results, e.g. `workflowrun.model.RunStatus`, `workflowrun.model.RunView`). The
+services, controllers and Spring Data repositories working on them stay in the feature package
+itself (`admin.BotService`, `admin.BotRepository`). Types that carry collaborators (beans), parsers,
+renderers, exceptions and package-private helpers stay next to their service. Small packages
+(e.g. `agent.loop`, the AI provider packages) are not split. Each Git
+provider lives below `repository` (`repository.gitea`, `repository.github`, ...), mirroring the AI
+providers below `ai`. `ArchitectureTest` enforces that every JPA entity sits in an `entity` package, that `entity`
+packages hold only entities, and that `entity`/`model` packages do not use services or repositories.
 
 ### Testing
 
@@ -135,6 +144,25 @@ src/main/java/org/remus/giteabot/
 - Integration tests use `@SpringBootTest` with embedded HTTP servers
 - Use `@ActiveProfiles("test")` with `application-test.properties` for test configuration
 - Aim for meaningful test coverage on new code
+
+### Database Migrations
+
+Flyway migrations live in `src/main/resources/db/migration/h2` and
+`src/main/resources/db/migration/postgresql`. Every change needs a script in
+both directories with the same version.
+
+- Name new scripts with a UTC timestamp version:
+  `V<yyyy>_<MM>_<dd>_<HHmm>__<lower_snake_description>.sql`,
+  e.g. `V2026_10_20_1430__add_bot_labels.sql`. Parallel pull requests then no
+  longer conflict over the next sequence number.
+- Flyway runs with `out-of-order=true`, so a script may be applied after one
+  with a newer timestamp. Do not rely on unmerged migrations from other pull
+  requests; if your script depends on another one, give it a later timestamp.
+- Never rename or edit a migration that has been merged. The existing
+  sequential scripts (`V1` to `V58`) are recorded in the schema history of
+  deployed databases and must keep their names and contents.
+- `FlywayMigrationNamingTest` enforces the naming scheme and that both vendor
+  directories contain the same versions.
 
 ### Prompt Files
 

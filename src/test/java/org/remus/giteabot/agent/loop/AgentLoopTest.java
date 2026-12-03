@@ -1,22 +1,30 @@
 package org.remus.giteabot.agent.loop;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.remus.giteabot.agent.session.AgentSession;
 import org.remus.giteabot.agent.session.AgentSessionService;
-import org.remus.giteabot.agent.session.PendingMessage;
+import org.remus.giteabot.agent.session.entity.AgentSession;
+import org.remus.giteabot.agent.session.model.PendingMessage;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.ai.AiAuditContext;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
-import org.remus.giteabot.ai.ChatTurn;
-import org.remus.giteabot.ai.StopReason;
-import org.remus.giteabot.ai.ToolDescriptor;
-import org.springframework.http.HttpHeaders;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.ai.model.ToolCall;
+import org.remus.giteabot.ai.model.ToolDescriptor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.converter.HttpMessageNotWritableException;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.HttpClientErrorException;
 
@@ -26,6 +34,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,10 +43,17 @@ import static org.mockito.Mockito.*;
 
 /**
  * Characterization tests for {@link AgentLoop}: round budget, history/session
- * synchronisation, Continue vs Finish dispatch.
+ * synchronisation, Continue vs Finish dispatch. The native tool-call exchange and
+ * the choice of transport are grouped in the nested classes.
  */
 @ExtendWith(MockitoExtension.class)
 class AgentLoopTest {
+
+    /** The budget of the text-mode tests: five rounds, 8000 output tokens. */
+    private static final AgentBudget BUDGET = new AgentBudget(5, 3, 3, 8000, 8_000, 120_000, 200_000, 0.7);
+
+    /** The budget of the native-tool tests: three rounds, 4000 output tokens. */
+    private static final AgentBudget NATIVE_BUDGET = new AgentBudget(3, 2, 2, 4000, 8_000, 120_000, 200_000, 0.7);
 
     @Mock private AiClient aiClient;
     @Mock private AgentSessionService sessionService;
@@ -47,17 +64,18 @@ class AgentLoopTest {
     void setUp() {
         AgentSession session = new AgentSession("owner", "repo", 42L, "title");
         session.setId(1L); // persisted session — the loop flushes id-bearing sessions
-        ctx = new AgentRunContext(session, "owner", "repo", 42L, Path.of("/tmp/ws"), "main");
+        ctx = AgentRunContext.forIssue(session, "owner", "repo", 42L, Workspace.unmanaged(Path.of("/tmp/ws")), "main");
         // lenient: the transient-session test below uses its own id-less session.
         lenient().when(sessionService.toAiMessages(session)).thenReturn(List.of());
     }
 
+    private AgentLoop loop() {
+        return new AgentLoop(aiClient, sessionService, BUDGET);
+    }
+
     @Test
     void run_strategyFinishesImmediately_singleAiCall() {
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000,
-                        8_000, 120_000,
-                        200_000, 0.7));
+        AgentLoop loop = loop();
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), eq(8000)))
                 .thenReturn(new ChatTurn("ai-final", List.of(), StopReason.END_TURN, 100, 7));
 
@@ -90,26 +108,15 @@ class AgentLoopTest {
         // A session with no id (e.g. the read-only review agent) must never be
         // written to the database; the loop is purely an in-memory conversation.
         AgentSession transientSession = new AgentSession("owner", "repo", 42L, "title");
-        AgentRunContext transientCtx = new AgentRunContext(
-                transientSession, "owner", "repo", 42L, Path.of("/tmp/ws"), "main");
+        AgentRunContext transientCtx = AgentRunContext.forIssue(
+                transientSession, "owner", "repo", 42L, Workspace.unmanaged(Path.of("/tmp/ws")), "main");
         when(sessionService.toAiMessages(transientSession)).thenReturn(List.of());
 
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000, 8_000, 120_000, 200_000, 0.7));
+        AgentLoop loop = loop();
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
                 .thenReturn(ChatTurn.text("review-text"));
 
-        AgentStrategy strategy = new AgentStrategy() {
-            @Override public String systemPrompt() { return "sys"; }
-            @Override public StepDecision step(AgentRunContext c, String r, int round) {
-                return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), r));
-            }
-            @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
-                throw new AssertionError("budget should not be exhausted");
-            }
-        };
-
-        LoopOutcome outcome = loop.run(transientCtx, "go", strategy);
+        LoopOutcome outcome = loop.run(transientCtx, "go", finishingStrategy());
 
         assertThat(outcome.success()).isTrue();
         verify(sessionService, never()).flushMessages(any(), anyList(), anyLong(), anyLong());
@@ -117,16 +124,13 @@ class AgentLoopTest {
 
     @Test
     void run_strategyContinuesOnce_thenFinishes_synchronizesHistoryBetweenCalls() {
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000,
-                        8_000, 120_000,
-                        200_000, 0.7));
+        AgentLoop loop = loop();
         // Snapshot the history list passed to each call (Mockito captures a live reference).
-        java.util.List<java.util.List<AiMessage>> historySnapshots = new java.util.ArrayList<>();
-        java.util.List<String> userMessages = new java.util.ArrayList<>();
+        List<List<AiMessage>> historySnapshots = new ArrayList<>();
+        List<String> userMessages = new ArrayList<>();
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
                 .thenAnswer(inv -> {
-                    historySnapshots.add(java.util.List.copyOf(inv.getArgument(0)));
+                    historySnapshots.add(List.copyOf(inv.getArgument(0)));
                     userMessages.add(inv.getArgument(1));
                     return ChatTurn.text(historySnapshots.size() == 1 ? "first-ai" : "second-ai");
                 });
@@ -164,34 +168,38 @@ class AgentLoopTest {
     }
 
     @Test
-    void run_publishesAgentLoopRoundDuringEachCall_andClearsItAfter() {
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000,
-                        8_000, 120_000,
-                        200_000, 0.7));
-        java.util.List<Integer> roundsDuringCalls = new java.util.ArrayList<>();
+    void run_retryAfterTransientFailure_keepsTheRoundOfTheAuditRun() {
+        AgentLoop loop = loop();
+        List<Integer> roundsDuringCalls = new ArrayList<>();
+        AtomicInteger aiCalls = new AtomicInteger();
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
                 .thenAnswer(inv -> {
-                    roundsDuringCalls.add(AiAuditContext.getRound());
-                    return ChatTurn.text("ai-" + roundsDuringCalls.size());
+                    // What the outermost (auditing) client does for every logical call.
+                    AiAuditContext.beginCall();
+                    roundsDuringCalls.add(AiAuditContext.currentRun().getRound());
+                    if (aiCalls.incrementAndGet() == 1) {
+                        throw new ResourceAccessException("Read timed out");
+                    }
+                    return ChatTurn.text("ai-" + aiCalls.get());
                 });
 
-        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger steps = new AtomicInteger();
         AgentStrategy strategy = new AgentStrategy() {
             @Override public String systemPrompt() { return "sys"; }
             @Override public StepDecision step(AgentRunContext c, String r, int round) {
-                if (calls.incrementAndGet() == 1) return new StepDecision.Continue("follow-up");
+                if (steps.incrementAndGet() == 1) return new StepDecision.Continue("follow-up");
                 return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), null));
             }
             @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) { return LoopOutcome.fail(c.baseBranch()); }
         };
 
-        loop.run(ctx, "kickoff", strategy);
+        try (var run = AiAuditContext.openRun("issue-writer", null)) {
+            loop.run(ctx, "kickoff", strategy);
+            assertThat(run.isRoundLimitReached()).isFalse();
+        }
 
-        // The audit recorder reads the round from the thread-local while the call is
-        // in flight; it must be gone once the loop stops calling the provider.
-        assertThat(roundsDuringCalls).containsExactly(1, 2);
-        assertThat(AiAuditContext.getRound()).isNull();
+        // The retried call stays in round 1; the follow-up is round 2.
+        assertThat(roundsDuringCalls).containsExactly(1, 1, 2);
     }
 
     @Test
@@ -213,7 +221,11 @@ class AgentLoopTest {
             }
         };
 
-        LoopOutcome outcome = loop.run(ctx, "go", strategy);
+        LoopOutcome outcome;
+        try (var run = AiAuditContext.openRun("issue-writer", null)) {
+            outcome = loop.run(ctx, "go", strategy);
+            assertThat(run.isRoundLimitReached()).isTrue();
+        }
 
         assertThat(outcome.success()).isFalse();
         assertThat(outcome.selectedBranch()).isEqualTo("dead-branch");
@@ -222,10 +234,7 @@ class AgentLoopTest {
 
     @Test
     void run_brokenPipeDuringAiRequest_retriesOnceAndSucceeds() {
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000,
-                        8_000, 120_000,
-                        200_000, 0.7));
+        AgentLoop loop = loop();
         HttpMessageNotWritableException brokenPipe = new HttpMessageNotWritableException(
                 "Could not write JSON", new SocketException("Broken pipe"));
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
@@ -240,10 +249,7 @@ class AgentLoopTest {
 
     @Test
     void run_nonNetworkSerializationFailure_doesNotRetry() {
-        AgentLoop loop = new AgentLoop(aiClient, sessionService,
-                new AgentBudget(5, 3, 3, 8000,
-                        8_000, 120_000,
-                        200_000, 0.7));
+        AgentLoop loop = loop();
         HttpMessageNotWritableException serializationFailure =
                 new HttpMessageNotWritableException("Could not write JSON");
         when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
@@ -251,6 +257,82 @@ class AgentLoopTest {
 
         assertThatThrownBy(() -> loop.run(ctx, "go", finishingStrategy()))
                 .isSameAs(serializationFailure);
+        verify(aiClient).chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "temporary failure", "maximum context length"})
+    void run_http408_retriesOnceWithExistingHistory(String body) {
+        List<AiMessage> history = List.of(
+                AiMessage.builder().role("user").content("earlier question").build(),
+                AiMessage.builder().role("assistant").content("earlier answer").build(),
+                AiMessage.builder().role("user").content("inspect the change").build(),
+                AiMessage.builder().role("assistant")
+                        .toolCalls(List.of(new ToolCall("read_1", "cat", null))).build(),
+                AiMessage.builder().role("tool").toolCallId("read_1")
+                        .toolResult("existing file contents").build());
+        when(sessionService.toAiMessages(ctx.session())).thenReturn(history);
+        when(aiClient.supportsNativeTools()).thenReturn(true);
+        lenient().when(aiClient.isPromptTooLongError(any())).thenCallRealMethod();
+        HttpClientErrorException failure = new HttpClientErrorException(HttpStatus.REQUEST_TIMEOUT,
+                "Request Timeout", body.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+        List<List<AiMessage>> attempts = new ArrayList<>();
+        when(aiClient.chatWithTools(anyList(), eq("go"), anyList(), eq("sys"), isNull(), eq(8000)))
+                .thenAnswer(invocation -> {
+                    attempts.add(List.copyOf(invocation.getArgument(0)));
+                    if (attempts.size() == 1) throw failure;
+                    return ChatTurn.text("ai-final");
+                });
+        AgentLoop loop = new AgentLoop(aiClient, sessionService,
+                // A prompt-length misclassification would compact this history.
+                new AgentBudget(1, 3, 3, 8000, 8_000, 32, 200_000, 0.7));
+
+        LoopOutcome outcome = loop.run(ctx, "go", new AgentStrategy() {
+            @Override public String systemPrompt() { return "sys"; }
+            @Override public ToolingMode preferredToolMode() { return ToolingMode.NATIVE; }
+            @Override public List<ToolDescriptor> toolDescriptors() {
+                return List.of(new ToolDescriptor("cat", "read", null));
+            }
+            @Override public StepDecision step(AgentRunContext c, String r, int round) {
+                assertThat(round).isEqualTo(1);
+                return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), r));
+            }
+            @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
+                throw new AssertionError("retry must not consume another round");
+            }
+        });
+
+        assertThat(outcome.success()).isTrue();
+        assertThat(outcome.payload()).isEqualTo("ai-final");
+        assertThat(attempts).containsExactly(history, history);
+        verify(sessionService).flushMessages(any(), eq(List.of(
+                new PendingMessage("user", "go"), new PendingMessage("assistant", "ai-final"))),
+                anyLong(), anyLong());
+    }
+
+    @Test
+    void run_http408FailsAgain_surfacesFailureAfterOneRetry() {
+        AgentLoop loop = loop();
+        HttpClientErrorException failure = new HttpClientErrorException(HttpStatus.REQUEST_TIMEOUT);
+        when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
+                .thenThrow(failure);
+
+        assertThatThrownBy(() -> loop.run(ctx, "go", finishingStrategy())).isSameAs(failure);
+
+        verify(aiClient, times(2)).chatWithTools(anyList(), eq("go"), eq(List.of()), eq("sys"), isNull(), eq(8000));
+        verify(sessionService, never()).flushMessages(any(), anyList(), anyLong(), anyLong());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 429})
+    void run_otherHttpErrors_doesNotRetry(int status) {
+        AgentLoop loop = loop();
+        HttpClientErrorException failure = new HttpClientErrorException(HttpStatus.valueOf(status));
+        when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
+                .thenThrow(failure);
+
+        assertThatThrownBy(() -> loop.run(ctx, "go", finishingStrategy())).isSameAs(failure);
+
         verify(aiClient).chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt());
     }
 
@@ -342,284 +424,358 @@ class AgentLoopTest {
                         new java.net.SocketException("Connection reset")))).isTrue();
     }
 
-    @Test
-    void run_preparationBoundsInitialRequestAndReplaysActualCurrentWithoutPostResponseCompaction() {
-        AgentBudget budget = new AgentBudget(2, 1, 0, 32, 4, 1, 2048, 0.7);
-        doCallRealMethod().when(aiClient).estimateRequestTokens(anyList(), anyString(), anyList(), anyString());
-        when(sessionService.toAiMessages(ctx.session())).thenReturn(List.of(
-                AiMessage.builder().role("user").content("old".repeat(1000)).build()));
-        List<List<AiMessage>> requests = new ArrayList<>();
-        List<String> currents = new ArrayList<>();
-        List<AgentRunContext.RoundObservation> observations = new ArrayList<>();
-        ctx.setRoundObserver(observations::add);
-        when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
-                .thenAnswer(inv -> {
-                    requests.add(List.copyOf(inv.getArgument(0)));
-                    currents.add(inv.getArgument(1));
-                    return new ChatTurn("answer", List.of(), StopReason.END_TURN, 2000, 7);
-                });
-        String evidence = "evidence".repeat(40);
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                assertThat(b).isSameAs(budget);
-                assertThat(client).isSameAs(aiClient);
-                assertThat(system).isEqualTo("sys");
-                assertThat(tools).isEmpty();
-                assertThat(aggressive).isFalse();
-                if (currents.isEmpty()) {
-                    history.clear();
-                    history.add(AiMessage.builder().role("tool").content(evidence).build());
-                }
-                return current.substring(0, Math.min(12, current.length()));
-            }
-            @Override
-            public StepDecision step(AgentRunContext c, String response, int round) {
-                return round == 1 ? new StepDecision.Continue("next".repeat(1000))
-                        : super.step(c, response, round);
-            }
-        };
+    // ------------------------------------------------------------------ pinned context
 
-        new AgentLoop(aiClient, sessionService, budget).run(ctx, "task".repeat(1000), strategy);
-
-        assertThat(currents).containsExactly("tasktasktask", "nextnextnext");
-        assertThat(requests.getFirst()).extracting(AiMessage::getContent).containsExactly(evidence);
-        assertThat(requests.get(1)).extracting(AiMessage::getContent)
-                .containsExactly(evidence, "tasktasktask", "answer");
-        assertThat(observations.getFirst().promptCharacterEstimate()).isEqualTo(evidence.length() + 12 + 3);
-        for (int i = 0; i < requests.size(); i++) {
-            assertThat(aiClient.estimateRequestTokens(requests.get(i), currents.get(i), List.of(), "sys")
-                    + budget.maxTokensPerCall())
-                    .isLessThanOrEqualTo((long) (budget.contextWindowTokens() * budget.proactiveCompactionThreshold()));
-        }
-        verify(sessionService, never()).truncateToolMessages(anyLong(), anyInt());
-    }
+    private static final String PINNED = "## Repository guidance\n\nRepository guidance: L17@1";
 
     @Test
-    void run_promptTooLongRetryRepreparesAggressivelyAndUsesSuccessfulCurrentInHistory() {
-        AgentBudget budget = new AgentBudget(2, 1, 0, 32, 4, 1, 2048, 0.7);
-        HttpClientErrorException rejection = HttpClientErrorException.create(HttpStatus.BAD_REQUEST,
-                "Bad Request", HttpHeaders.EMPTY, "prompt is too long".getBytes(StandardCharsets.UTF_8),
-                StandardCharsets.UTF_8);
-        when(aiClient.isPromptTooLongError(rejection)).thenReturn(true);
-        List<Boolean> aggressiveFlags = new ArrayList<>();
-        List<String> currents = new ArrayList<>();
-        List<List<AiMessage>> requests = new ArrayList<>();
-        when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
-                .thenAnswer(inv -> {
-                    currents.add(inv.getArgument(1));
-                    requests.add(List.copyOf(inv.getArgument(0)));
-                    if (currents.size() == 1) {
-                        throw rejection;
-                    }
-                    return ChatTurn.text("answer");
-                });
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                aggressiveFlags.add(aggressive);
-                if (aggressive) {
-                    assertThat(current).isEqualTo("prepared");
-                    // Generic aggressive compaction must not have removed this evidence.
-                    assertThat(history).hasSize(6);
-                    history.clear();
-                    history.add(AiMessage.builder().role("user").content("retained").build());
-                    return "smaller";
-                }
-                if (currents.isEmpty()) {
-                    for (int i = 0; i < 6; i++) {
-                        history.add(AiMessage.builder().role("user").content("evidence-" + i).build());
-                    }
-                    return "prepared";
-                }
-                return current;
-            }
-            @Override
-            public StepDecision step(AgentRunContext c, String response, int round) {
-                return round == 1 ? new StepDecision.Continue("next") : super.step(c, response, round);
-            }
-        };
-
-        new AgentLoop(aiClient, sessionService, budget).run(ctx, "original", strategy);
-
-        assertThat(aggressiveFlags).containsExactly(false, true, false);
-        assertThat(currents).containsExactly("prepared", "smaller", "next");
-        assertThat(requests.get(1)).extracting(AiMessage::getContent).containsExactly("retained");
-        assertThat(requests.get(2)).extracting(AiMessage::getContent)
-                .containsExactly("retained", "smaller", "answer");
-    }
-
-    @Test
-    void run_preparesAgainForNetworkRetryWithoutAggressiveFlag() {
-        List<Boolean> flags = new ArrayList<>();
-        when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
-                .thenThrow(new ResourceAccessException("Connection reset"))
-                .thenReturn(ChatTurn.text("answer"));
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                flags.add(aggressive);
-                return "prepared";
-            }
-        };
-
-        new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 32, 4, 1000, 2048, 0.7)).run(ctx, "go", strategy);
-
-        assertThat(flags).containsExactly(false, false);
-        verify(aiClient, times(2)).chatWithTools(anyList(), eq("prepared"), anyList(),
-                eq("sys"), isNull(), eq(32));
-    }
-
-    @Test
-    void run_promptTooLongWithPreparationStillStopsAfterTwoProviderAttempts() {
-        HttpClientErrorException rejection = HttpClientErrorException.create(HttpStatus.BAD_REQUEST,
-                "Bad Request", HttpHeaders.EMPTY, "prompt is too long".getBytes(StandardCharsets.UTF_8),
-                StandardCharsets.UTF_8);
-        when(aiClient.isPromptTooLongError(rejection)).thenReturn(true);
-        when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
-                .thenThrow(rejection);
-        List<Boolean> flags = new ArrayList<>();
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                flags.add(aggressive);
-                return current;
-            }
-        };
-
-        assertThatThrownBy(() -> new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 32, 4, 1000, 2048, 0.7)).run(ctx, "go", strategy))
-                .isSameAs(rejection);
-
-        assertThat(flags).containsExactly(false, true);
-        verify(aiClient, times(2)).chatWithTools(anyList(), eq("go"), anyList(), eq("sys"), isNull(), eq(32));
-    }
-
-    @Test
-    void run_defaultLegacyPromptTooLongRetainsExistingAggressiveCompactor() {
+    void pinnedContext_isNotAddedWhileTheRequestStillCarriesIt() {
         List<AiMessage> history = new ArrayList<>();
-        for (int i = 0; i < 6; i++) {
-            history.add(AiMessage.builder().role("user").content("evidence-" + i).build());
-        }
-        when(sessionService.toAiMessages(ctx.session())).thenReturn(history);
-        HttpClientErrorException rejection = HttpClientErrorException.create(HttpStatus.BAD_REQUEST,
-                "Bad Request", HttpHeaders.EMPTY, "prompt is too long".getBytes(StandardCharsets.UTF_8),
-                StandardCharsets.UTF_8);
-        when(aiClient.isPromptTooLongError(rejection)).thenReturn(true);
+        AiMessage pinned = AiMessage.builder().role("user").content(PINNED).build();
+
+        AgentLoop.restorePinned(history, "kickoff\n\n" + PINNED, pinned);
+        assertThat(history).isEmpty();
+
+        history.add(AiMessage.builder().role("user").content("kickoff\n\n" + PINNED).build());
+        AgentLoop.restorePinned(history, "", pinned);
+        assertThat(history).hasSize(1);
+    }
+
+    @Test
+    void pinnedContext_isRestoredOnceAtTheStartAfterCompactionDroppedIt() {
+        List<AiMessage> history = new ArrayList<>(List.of(
+                AiMessage.builder().role("user").content("[Earlier conversation compacted]").build(),
+                AiMessage.builder().role("assistant").content("later answer").build()));
+        AiMessage pinned = AiMessage.builder().role("user").content(PINNED).build();
+
+        AgentLoop.restorePinned(history, "next", pinned);
+        AgentLoop.restorePinned(history, "next", pinned);
+
+        assertThat(history).hasSize(3);
+        assertThat(history.getFirst().getContent()).isEqualTo(PINNED);
+        assertThat(history.stream().filter(m -> PINNED.equals(m.getContent()))).hasSize(1);
+    }
+
+    @Test
+    void pinnedContext_survivesAggressiveCompactionWithoutBeingPersistedOrDuplicated() {
+        when(aiClient.isPromptTooLongError(any())).thenReturn(true);
         List<List<AiMessage>> requests = new ArrayList<>();
-        when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
-                .thenAnswer(inv -> {
-                    requests.add(List.copyOf(inv.getArgument(0)));
-                    if (requests.size() == 1) {
-                        throw rejection;
+        AtomicInteger calls = new AtomicInteger();
+        when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
+                .thenAnswer(invocation -> {
+                    int call = calls.incrementAndGet();
+                    requests.add(List.copyOf(invocation.getArgument(0)));
+                    if (call == 3) {
+                        throw new HttpClientErrorException(HttpStatus.BAD_REQUEST, "too long");
                     }
-                    return ChatTurn.text("done");
+                    return ChatTurn.text("answer-" + call);
                 });
+        AgentLoop loop = new AgentLoop(aiClient, sessionService,
+                // A tiny history budget, so the prompt-too-long retry really drops the kickoff.
+                new AgentBudget(5, 3, 3, 8000, 8_000, 10, 200_000, 0.7));
+        AtomicInteger rounds = new AtomicInteger();
 
-        new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 32, 4, 1, 2048, 0.7)).run(ctx, "go", finishingStrategy());
+        LoopOutcome outcome = loop.run(ctx, "kickoff\n\n" + PINNED, new AgentStrategy() {
+            @Override public String systemPrompt() { return "sys"; }
+            @Override public String pinnedContext() { return PINNED; }
+            @Override public StepDecision step(AgentRunContext c, String r, int round) {
+                return rounds.incrementAndGet() < 3
+                        ? new StepDecision.Continue("next-" + round)
+                        : new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), r));
+            }
+            @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
+                throw new AssertionError("budget should not be exhausted");
+            }
+        });
 
-        assertThat(requests.getFirst()).hasSize(6);
-        assertThat(requests.get(1)).hasSize(3);
-        assertThat(requests.get(1).getFirst().getContent()).contains("aggressively compacted");
-        assertThat(requests.get(1).subList(1, 3)).extracting(AiMessage::getContent)
-                .containsExactly("evidence-4", "evidence-5");
+        assertThat(outcome.success()).isTrue();
+        // Before compaction the kickoff carries the guidance; the retry after compaction gets it back.
+        List<AiMessage> retried = requests.get(3);
+        assertThat(retried.stream().map(AiMessage::getContent)).doesNotContain("kickoff\n\n" + PINNED);
+        assertThat(retried.getFirst().getContent()).isEqualTo(PINNED);
+        for (List<AiMessage> request : requests) {
+            assertThat(request.stream().filter(m -> m.getContent() != null
+                    && m.getContent().contains(PINNED))).hasSizeLessThanOrEqualTo(1);
+        }
+        // Only the kickoff that delivered it is session history; the restored copy never is.
+        verify(sessionService, atLeastOnce()).flushMessages(any(), anyList(), anyLong(), anyLong());
+        verify(sessionService, never()).flushMessages(any(),
+                argThat(messages -> messages.contains(new PendingMessage("user", PINNED))),
+                anyLong(), anyLong());
     }
 
-    @Test
-    void run_mandatoryOnlyOverflowFailsBeforeProviderWithoutProviderFailureObservation() {
-        AtomicInteger providerFailures = new AtomicInteger();
-        ctx.setProviderCallFailureObserver(providerFailures::incrementAndGet);
-        when(aiClient.estimateRequestTokens(anyList(), anyString(), anyList(), anyString())).thenReturn(701L);
-        ContextBudgetExceededException failure = new ContextBudgetExceededException("Mandatory context cannot fit");
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                long input = client.estimateRequestTokens(history, current, tools, system);
-                if (input + b.maxTokensPerCall() > b.contextWindowTokens() * b.proactiveCompactionThreshold()) {
-                    throw failure;
+    /**
+     * Verifies that {@link AgentLoop} correctly forwards native tool-call results
+     * back to the AI provider as a properly-structured conversation history:
+     * <ul>
+     *   <li>The previous {@code assistant} turn carries its {@code tool_calls} so
+     *       providers can correlate {@code tool_result} blocks by id (Anthropic +
+     *       OpenAI reject mismatched ids).</li>
+     *   <li>Each {@link StepDecision.ToolCallResult} becomes a separate
+     *       {@code tool}-role {@link AiMessage} with the right {@code toolCallId}.</li>
+     *   <li>No spurious empty user message is inserted between rounds when the
+     *       strategy provides no follow-up text.</li>
+     *   <li>The flushed batch carries the same payload, so the exchange can be
+     *       replayed by a follow-up run.</li>
+     * </ul>
+     */
+    @Nested
+    class NativeToolResults {
+
+        @Test
+        void continueWithToolResults_emitsAssistantWithToolCallsAndOneToolMessagePerResult() {
+            when(aiClient.supportsNativeTools()).thenReturn(true);
+
+            // Round 1: model emits two tool_calls.
+            ToolCall call1 = new ToolCall("call_aaa", "cat", null);
+            ToolCall call2 = new ToolCall("call_bbb", "rg",  null);
+            ChatTurn round1 = new ChatTurn("inspecting…", List.of(call1, call2), StopReason.TOOL_USE, 0L, 0L);
+            // Round 2: model returns final text and we Finish.
+            ChatTurn round2 = new ChatTurn("done", List.of(), StopReason.END_TURN, 0L, 0L);
+
+            when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
+                    .thenReturn(round1, round2);
+
+            AtomicInteger callCount = new AtomicInteger();
+            AgentStrategy strategy = nativeStrategy(List.of(new ToolDescriptor("cat", "read", null),
+                    new ToolDescriptor("rg", "search", null)), (c, turn) -> {
+                if (callCount.incrementAndGet() == 1) {
+                    return new StepDecision.ContinueWithToolResults(List.of(
+                            new StepDecision.ToolCallResult("call_aaa", "file content of cat"),
+                            new StepDecision.ToolCallResult("call_bbb", "rg found 3 matches")
+                    ), null);
                 }
-                return current;
-            }
-        };
+                return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), null));
+            });
 
-        assertThatThrownBy(() -> new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 100, 4, 1000, 1000, 0.8)).run(ctx, "mandatory", strategy))
-                .isSameAs(failure);
+            LoopOutcome outcome = nativeLoop().run(ctx, "go", strategy);
 
-        verify(aiClient, never()).chatWithTools(anyList(), anyString(), anyList(), anyString(), any(), any());
-        assertThat(providerFailures).hasValue(0);
-        assertThat(AiAuditContext.getRound()).isNull();
-    }
+            assertThat(outcome.success()).isTrue();
 
-    @Test
-    void run_requestPreparationIsDefaultOffForLegacyStrategy() {
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override public boolean usesRequestPreparation() { return false; }
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> tools, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                throw new AssertionError("Preparation must remain opt-in");
-            }
-        };
-        assertThat(finishingStrategy().usesRequestPreparation()).isFalse();
-        assertThat(finishingStrategy().prepareRequest(ctx, new ArrayList<>(), "original", "sys",
-                List.of(), null, aiClient, false)).isEqualTo("original");
-        when(aiClient.chatWithTools(anyList(), eq("original"), anyList(), anyString(), isNull(), anyInt()))
-                .thenReturn(ChatTurn.text("answer"));
+            // Capture the history passed into round 2 — that's where the assistant+toolCalls and
+            // the two tool-role messages from round 1 must show up.
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<AiMessage>> historyCaptor = ArgumentCaptor.forClass(List.class);
+            verify(aiClient, times(2))
+                    .chatWithTools(historyCaptor.capture(), anyString(), anyList(), anyString(), isNull(), anyInt());
 
-        new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 32, 4, 1000, 2048, 0.7)).run(ctx, "original", strategy);
+            List<AiMessage> round2History = historyCaptor.getAllValues().get(1);
+            // Expect: user("go"), assistant(toolCalls=[call_aaa, call_bbb]), tool(call_aaa), tool(call_bbb)
+            assertThat(round2History).hasSize(4);
+            assertThat(round2History.get(0).getRole()).isEqualTo("user");
+            assertThat(round2History.get(0).getContent()).isEqualTo("go");
 
-        verify(aiClient).chatWithTools(anyList(), eq("original"), eq(List.of()), eq("sys"), isNull(), eq(32));
-    }
+            AiMessage assistant = round2History.get(1);
+            assertThat(assistant.getRole()).isEqualTo("assistant");
+            assertThat(assistant.getToolCalls()).extracting(ToolCall::id)
+                    .containsExactly("call_aaa", "call_bbb");
 
-    @Test
-    void run_nativeModeNeverInvokesOptInRequestPreparation() {
-        List<ToolDescriptor> tools = List.of(new ToolDescriptor("read", "Read source", null));
-        when(aiClient.supportsNativeTools()).thenReturn(true);
-        when(aiClient.chatWithTools(anyList(), eq("original"), eq(tools), anyString(), isNull(), anyInt()))
-                .thenReturn(ChatTurn.text("answer"));
-        AgentStrategy strategy = new PreparingStrategy() {
-            @Override public ToolingMode preferredToolMode() { return ToolingMode.NATIVE; }
-            @Override public List<ToolDescriptor> toolDescriptors() { return tools; }
-            @Override
-            public String prepareRequest(AgentRunContext c, List<AiMessage> history, String current,
-                                         String system, List<ToolDescriptor> descriptors, AgentBudget b,
-                                         AiClient client, boolean aggressive) {
-                throw new AssertionError("Native preparation is not supported");
-            }
-        };
+            AiMessage toolA = round2History.get(2);
+            assertThat(toolA.getRole()).isEqualTo("tool");
+            assertThat(toolA.getToolCallId()).isEqualTo("call_aaa");
+            assertThat(toolA.getToolResult()).isEqualTo("file content of cat");
 
-        new AgentLoop(aiClient, sessionService,
-                new AgentBudget(1, 1, 0, 32, 4, 1000, 2048, 0.7)).run(ctx, "original", strategy);
+            AiMessage toolB = round2History.get(3);
+            assertThat(toolB.getRole()).isEqualTo("tool");
+            assertThat(toolB.getToolCallId()).isEqualTo("call_bbb");
+            assertThat(toolB.getToolResult()).isEqualTo("rg found 3 matches");
 
-        assertThat(ctx.toolingMode()).isEqualTo(ToolingMode.NATIVE);
-    }
-
-    private static class PreparingStrategy implements AgentStrategy {
-        @Override public String systemPrompt() { return "sys"; }
-        @Override public boolean usesRequestPreparation() { return true; }
-        @Override public StepDecision step(AgentRunContext c, String response, int round) {
-            return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), response));
+            // The first round is flushed as one batch; the session log receives the
+            // tool results too (textual mirror for post-hoc review) plus the native
+            // payload that lets a later run replay the pair, with no spurious
+            // follow-up user message since the strategy supplied none.
+            verify(sessionService).flushMessages(any(), eq(List.of(
+                    new PendingMessage("user", "go"),
+                    new PendingMessage("assistant", "inspecting…",
+                            new PendingMessage.ToolPayload(List.of(call1, call2), null)),
+                    new PendingMessage("tool", "[call_aaa] file content of cat",
+                            new PendingMessage.ToolPayload(null, "call_aaa")),
+                    new PendingMessage("tool", "[call_bbb] rg found 3 matches",
+                            new PendingMessage.ToolPayload(null, "call_bbb")))),
+                    anyLong(), anyLong());
         }
-        @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
-            throw new AssertionError("budget should not be exhausted");
+
+        @Test
+        void finishOnAToolCallRound_persistsTheAssistantTurnWithTheResultsItRan() {
+            when(aiClient.supportsNativeTools()).thenReturn(true);
+
+            // The coding agent's normal ending: one round announces a patch, runs it, sees a
+            // diff and stops. The loop is the only writer of the session, so a Finish that
+            // drops the results leaves the turn answered by nothing.
+            ToolCall call = new ToolCall("call_aaa", "patch-file", null);
+            ChatTurn round1 = new ChatTurn("", List.of(call), StopReason.TOOL_USE, 0L, 0L);
+            when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
+                    .thenReturn(round1);
+
+            AgentStrategy strategy = nativeStrategy(List.of(new ToolDescriptor("patch-file", "patch", null)),
+                    (c, turn) -> new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), null),
+                            List.of(new StepDecision.ToolCallResult("call_aaa",
+                                    "patched tests/e2e/features/Feature.feature (EXACT)"))));
+
+            LoopOutcome outcome = nativeLoop().run(ctx, "go", strategy);
+
+            assertThat(outcome.success()).isTrue();
+            // One AI call, one flush: the terminal round carries the pair in its own batch.
+            verify(aiClient, times(1))
+                    .chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt());
+            verify(sessionService).flushMessages(any(), eq(List.of(
+                    new PendingMessage("user", "go"),
+                    new PendingMessage("assistant", "",
+                            new PendingMessage.ToolPayload(List.of(call), null)),
+                    new PendingMessage("tool", "[call_aaa] patched tests/e2e/features/Feature.feature (EXACT)",
+                            new PendingMessage.ToolPayload(null, "call_aaa")))),
+                    anyLong(), anyLong());
+        }
+
+        @Test
+        void continueWithToolResults_deliversTheFollowUpTextAsTheNextUserTurn() {
+            when(aiClient.supportsNativeTools()).thenReturn(true);
+
+            ToolCall call = new ToolCall("call_aaa", "cat", null);
+            ChatTurn round1 = new ChatTurn("reading", List.of(call), StopReason.TOOL_USE, 0L, 0L);
+            ChatTurn round2 = new ChatTurn("final answer", List.of(), StopReason.END_TURN, 0L, 0L);
+            when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
+                    .thenReturn(round1, round2);
+
+            AtomicInteger callCount = new AtomicInteger();
+            AgentStrategy strategy = nativeStrategy(List.of(new ToolDescriptor("cat", "read", null)), (c, turn) -> {
+                if (callCount.incrementAndGet() == 1) {
+                    // The writer's wrap-up round: the calls are refused and the follow
+                    // slot carries the instruction the model has to answer.
+                    return new StepDecision.ContinueWithToolResults(List.of(
+                            new StepDecision.ToolCallResult("call_aaa",
+                                    "not executed — the repository-context budget is exhausted")),
+                            "## Context rounds exhausted\n\nReturn your final answer now.");
+                }
+                return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), null));
+            });
+
+            nativeLoop().run(ctx, "go", strategy);
+
+            // The model only learns about the wrap-up round through this second request:
+            // the skipped result, the assistant turn it answers, and the instruction as
+            // the next user turn.
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<AiMessage>> historyCaptor = ArgumentCaptor.forClass(List.class);
+            ArgumentCaptor<String> messageCaptor = ArgumentCaptor.forClass(String.class);
+            verify(aiClient, times(2)).chatWithTools(historyCaptor.capture(), messageCaptor.capture(),
+                    anyList(), anyString(), isNull(), anyInt());
+
+            // The wrap-up instruction is the request's user message — that is how the model
+            // learns that the budget is spent and that it has to answer now.
+            assertThat(messageCaptor.getAllValues().get(1)).contains("Context rounds exhausted");
+            List<AiMessage> round2History = historyCaptor.getAllValues().get(1);
+            assertThat(round2History).extracting(AiMessage::getRole)
+                    .containsExactly("user", "assistant", "tool");
+            assertThat(round2History.get(1).getToolCalls()).extracting(ToolCall::id).containsExactly("call_aaa");
+            assertThat(round2History.get(2).getToolResult())
+                    .isEqualTo("not executed — the repository-context budget is exhausted");
+
+            // The round is also written to the session log, wrap-up included, so a
+            // follow-up run replays the instruction that ended the refused exchange.
+            verify(sessionService).flushMessages(any(), eq(List.of(
+                    new PendingMessage("user", "go"),
+                    new PendingMessage("assistant", "reading",
+                            new PendingMessage.ToolPayload(List.of(call), null)),
+                    new PendingMessage("tool", "[call_aaa] not executed — the repository-context budget is exhausted",
+                            new PendingMessage.ToolPayload(null, "call_aaa")),
+                    new PendingMessage("user", "## Context rounds exhausted\n\nReturn your final answer now."))),
+                    anyLong(), anyLong());
         }
     }
 
+    /**
+     * {@link AgentLoop} picks the right transport (native vs. legacy) based on
+     * strategy preference and client capability.
+     */
+    @Nested
+    class ToolModeSelection {
+
+        @Test
+        void run_nativeStrategyAndCapableClient_callsChatWithTools() {
+            when(aiClient.supportsNativeTools()).thenReturn(true);
+            when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
+                    .thenReturn(new ChatTurn("done", List.of(), StopReason.END_TURN, 0L, 0L));
+
+            ToolDescriptor descriptor = new ToolDescriptor("ping", "ping the server", null);
+
+            LoopOutcome outcome = nativeLoop().run(ctx, "go", reportingStrategy(List.of(descriptor)));
+
+            assertThat(outcome.success()).isTrue();
+            assertThat(outcome.payload()).isEqualTo("native");
+            verify(aiClient, times(1))
+                    .chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt());
+            verify(aiClient, never())
+                    .chat(anyList(), anyString(), anyString(), isNull(), anyInt());
+        }
+
+        /** A legacy client, or a native strategy without descriptors, gets a typed text turn. */
+        @ParameterizedTest(name = "client supports native tools: {0}, descriptors: {1}")
+        @MethodSource("legacyFallbacks")
+        void run_nativeStrategyFallsBack_usesTypedTextTurnAndLegacyHandler(
+                boolean clientSupportsNativeTools, List<ToolDescriptor> descriptors) {
+            when(aiClient.supportsNativeTools()).thenReturn(clientSupportsNativeTools);
+            when(aiClient.chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt()))
+                    .thenReturn(ChatTurn.text("plain text"));
+
+            LoopOutcome outcome = nativeLoop().run(ctx, "go", reportingStrategy(descriptors));
+
+            assertThat(outcome.payload()).isEqualTo("legacy");
+            verify(aiClient).chatWithTools(anyList(), anyString(), eq(List.of()), anyString(), isNull(), anyInt());
+            verify(aiClient, never()).chat(anyList(), anyString(), anyString(), isNull(), anyInt());
+        }
+
+        static Stream<Arguments> legacyFallbacks() {
+            return Stream.of(
+                    Arguments.of(false, List.of(new ToolDescriptor("ping", "ping", null))),
+                    Arguments.of(true, List.of()));
+        }
+
+        @Test
+        void run_chatTurnWithToolCalls_isForwardedToStrategy() {
+            when(aiClient.supportsNativeTools()).thenReturn(true);
+            ToolCall call = new ToolCall("call_1", "ping", null);
+            when(aiClient.chatWithTools(anyList(), anyString(), anyList(), anyString(), isNull(), anyInt()))
+                    .thenReturn(new ChatTurn("intermediate", List.of(call), StopReason.TOOL_USE, 0L, 0L));
+
+            AtomicReference<ChatTurn> seen = new AtomicReference<>();
+            AgentStrategy strategy = nativeStrategy(List.of(new ToolDescriptor("ping", "ping", null)), (c, turn) -> {
+                seen.set(turn);
+                return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), null));
+            });
+
+            nativeLoop().run(ctx, "go", strategy);
+
+            assertThat(seen.get()).isNotNull();
+            assertThat(seen.get().assistantText()).isEqualTo("intermediate");
+            assertThat(seen.get().toolCalls()).hasSize(1);
+            assertThat(seen.get().toolCalls().getFirst().id()).isEqualTo("call_1");
+        }
+
+        /** A native strategy whose payload names the step that ran: {@code native} or {@code legacy}. */
+        private static AgentStrategy reportingStrategy(List<ToolDescriptor> descriptors) {
+            return new AgentStrategy() {
+                @Override public String systemPrompt() { return "sys"; }
+                @Override public StepDecision step(AgentRunContext c, String r, int round) {
+                    return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), "legacy"));
+                }
+                @Override public StepDecision step(AgentRunContext c, ChatTurn turn, int round) {
+                    return new StepDecision.Finish(LoopOutcome.success(c.baseBranch(), "native"));
+                }
+                @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
+                    return LoopOutcome.fail(c.baseBranch());
+                }
+                @Override public ToolingMode preferredToolMode() { return ToolingMode.NATIVE; }
+                @Override public List<ToolDescriptor> toolDescriptors() { return descriptors; }
+            };
+        }
+    }
+
+    private AgentLoop nativeLoop() {
+        return new AgentLoop(aiClient, sessionService, NATIVE_BUDGET);
+    }
+
+    /** A text-mode strategy that finishes on the first response with it as the payload. */
     private static AgentStrategy finishingStrategy() {
         return new AgentStrategy() {
             @Override public String systemPrompt() { return "sys"; }
@@ -628,6 +784,33 @@ class AgentLoopTest {
             }
             @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
                 throw new AssertionError("budget should not be exhausted");
+            }
+        };
+    }
+
+    /** What a native strategy does with a turn; {@link #nativeStrategy} supplies the rest. */
+    @FunctionalInterface
+    private interface TurnStep {
+        StepDecision step(AgentRunContext context, ChatTurn turn);
+    }
+
+    /**
+     * A strategy preferring native tools with the given descriptors: every turn goes to
+     * {@code onTurn}, the text step must never run, and an exhausted budget fails.
+     */
+    private static AgentStrategy nativeStrategy(List<ToolDescriptor> descriptors, TurnStep onTurn) {
+        return new AgentStrategy() {
+            @Override public String systemPrompt() { return "sys"; }
+            @Override public ToolingMode preferredToolMode() { return ToolingMode.NATIVE; }
+            @Override public List<ToolDescriptor> toolDescriptors() { return descriptors; }
+            @Override public StepDecision step(AgentRunContext c, ChatTurn turn, int round) {
+                return onTurn.step(c, turn);
+            }
+            @Override public StepDecision step(AgentRunContext c, String aiResponse, int round) {
+                throw new AssertionError("text step should not be called in NATIVE mode");
+            }
+            @Override public LoopOutcome onBudgetExhausted(AgentRunContext c) {
+                return LoopOutcome.fail(c.baseBranch());
             }
         };
     }

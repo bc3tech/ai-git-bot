@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.remus.giteabot.eventhook.entity.EventHookDelivery;
+import org.remus.giteabot.eventhook.entity.EventHookEndpoint;
+import org.remus.giteabot.eventhook.model.DeliveryStatus;
 import org.springframework.data.domain.PageRequest;
 
 import java.util.ArrayList;
@@ -18,7 +21,7 @@ import static org.mockito.Mockito.*;
  * Repository-mock tests for the GC decision logic (cutoff computation, keep
  * semantics, per-endpoint independence). The status filter that exempts
  * PENDING/RETRYING rows lives in the JPQL of {@code deleteTerminalBefore},
- * which Spring Data validates at context boot ({@code GiteaBotApplicationTests}).
+ * which Spring Data validates at context boot ({@code AiGitBotApplicationTests}).
  */
 @ExtendWith(MockitoExtension.class)
 class EventHookDeliveryGarbageCollectorTest {

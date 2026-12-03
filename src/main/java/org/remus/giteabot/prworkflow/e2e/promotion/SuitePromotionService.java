@@ -2,16 +2,19 @@ package org.remus.giteabot.prworkflow.e2e.promotion;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.remus.giteabot.admin.Bot;
-import org.remus.giteabot.admin.GiteaClientFactory;
-import org.remus.giteabot.agent.validation.WorkspaceResult;
+import org.remus.giteabot.admin.RepositoryPlatformFactory;
+import org.remus.giteabot.admin.entity.Bot;
+import org.remus.giteabot.agent.validation.Workspace;
 import org.remus.giteabot.agent.validation.WorkspaceService;
-import org.remus.giteabot.prworkflow.PrWorkflowRun;
+import org.remus.giteabot.agent.validation.model.PullRequestWorkspaceMode;
+import org.remus.giteabot.agent.validation.model.WorkspaceResult;
 import org.remus.giteabot.prworkflow.PrWorkflowRunRepository;
-import org.remus.giteabot.prworkflow.e2e.PrTestCase;
-import org.remus.giteabot.prworkflow.e2e.PrTestSuite;
-import org.remus.giteabot.prworkflow.e2e.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestCase;
+import org.remus.giteabot.prworkflow.e2e.entity.PrTestSuite;
+import org.remus.giteabot.prworkflow.e2e.model.SuiteLifecycleMode;
+import org.remus.giteabot.prworkflow.entity.PrWorkflowRun;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.RepositoryPlatform;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -68,11 +71,8 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class SuitePromotionService {
 
-    private static final String GIT_AUTHOR_NAME = "AI-Git-Bot";
-    private static final String GIT_AUTHOR_EMAIL = "ai-git-bot@local";
-
     private final WorkspaceService workspaceService;
-    private final GiteaClientFactory giteaClientFactory;
+    private final RepositoryPlatformFactory repositoryPlatformFactory;
     private final PrWorkflowRunRepository runRepository;
 
     public Outcome promote(Bot bot, PrWorkflowRun run, PrTestSuite suite,
@@ -98,12 +98,13 @@ public class SuitePromotionService {
             return Outcome.alreadyPromoted(run.getFollowUpPrNumber());
         }
 
-        RepositoryApiClient client;
+        RepositoryPlatform platform;
         try {
-            client = giteaClientFactory.getApiClient(bot.getGitIntegration());
+            platform = repositoryPlatformFactory.getPlatform(bot.getGitIntegration());
         } catch (RuntimeException e) {
             return Outcome.failure("Failed to obtain repository client: " + e.getMessage());
         }
+        RepositoryApiClient client = platform.getClient();
 
         long prNumber = suite.getPrNumber();
         if (mode == SuiteLifecycleMode.OFFER_AS_PR
@@ -137,19 +138,19 @@ public class SuitePromotionService {
         };
 
         WorkspaceResult ws = mode == SuiteLifecycleMode.COMMIT_TO_PR
-                ? workspaceService.prepareWritablePullRequestWorkspace(
-                        client, repoOwner, repoName, baseBranch, prNumber)
+                ? workspaceService.preparePullRequestWorkspace(
+                        platform, repoOwner, repoName, baseBranch, prNumber,
+                        PullRequestWorkspaceMode.PUSH_BACK)
                 : workspaceService.prepareWorkspace(
-                        client, repoOwner, repoName, baseBranch,
+                        platform, repoOwner, repoName, baseBranch,
                         mode == SuiteLifecycleMode.PROMOTE_ON_MERGE ? null : prNumber);
         if (!ws.success()) {
             return Outcome.failure("Workspace preparation failed: " + ws.error());
         }
-        Path workspace = ws.workspacePath();
-        try {
+        try (Workspace workspace = ws.workspace()) {
             final List<String> writtenPaths;
             try {
-                writtenPaths = writeCases(workspace, targetDir, suite.getCases());
+                writtenPaths = writeCases(workspace.path(), targetDir, suite.getCases());
             } catch (IOException e) {
                 return Outcome.failure("Failed to write E2E test cases: " + e.getMessage());
             }
@@ -157,9 +158,8 @@ public class SuitePromotionService {
                 return Outcome.failure("Failed to write E2E test cases: no files were written.");
             }
 
-            boolean pushed = workspaceService.commitAndPush(workspace, workBranch,
+            boolean pushed = workspace.commitAndPush(workBranch,
                     commitMessage(mode, prNumber),
-                    GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL,
                     mode != SuiteLifecycleMode.COMMIT_TO_PR);
             if (!pushed) {
                 return Outcome.failure("git commit/push failed for branch '" + workBranch + "'.");
@@ -191,8 +191,6 @@ public class SuitePromotionService {
             log.info("M7 promotion: opened follow-up PR #{} on {}/{} (mode={}, branch={})",
                     followUpPr, repoOwner, repoName, mode, workBranch);
             return Outcome.promoted(followUpPr, workBranch, writtenPaths);
-        } finally {
-            workspaceService.cleanupWorkspace(workspace);
         }
     }
 
