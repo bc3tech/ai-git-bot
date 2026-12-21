@@ -30,6 +30,7 @@ import org.remus.giteabot.prworkflow.model.PrWorkflowContext;
 import org.remus.giteabot.prworkflow.model.PrWorkflowRunStatus;
 import org.remus.giteabot.prworkflow.readmesync.ReadmeSyncSlashCommandHandler;
 import org.remus.giteabot.prworkflow.review.CodeReviewService;
+import org.remus.giteabot.review.state.ReviewStateService;
 import org.remus.giteabot.prworkflow.review.ReviewWorkflow;
 import org.remus.giteabot.prworkflow.unittest.UnitTestSlashCommandHandler;
 import org.remus.giteabot.prworkflow.unittest.UnitTestWorkflow;
@@ -43,6 +44,7 @@ import org.remus.giteabot.util.BranchFilter;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Optional;
@@ -107,6 +109,7 @@ public class BotWebhookService {
     private final WorkflowSelectionService workflowSelectionService;
     private final IssueWorkflowOrchestrator issueWorkflowOrchestrator;
     private final PrOutcomeService prOutcomeService;
+    private final ReviewStateService reviewStateService;
 
     public BotWebhookService(RepositoryPlatformFactory repositoryPlatformFactory,
                              AgentSessionService agentSessionService,
@@ -124,7 +127,8 @@ public class BotWebhookService {
                              LearningCommandHandler learningCommandHandler,
                              WorkflowSelectionService workflowSelectionService,
                              IssueWorkflowOrchestrator issueWorkflowOrchestrator,
-                             PrOutcomeService prOutcomeService) {
+                             PrOutcomeService prOutcomeService,
+                             ReviewStateService reviewStateService) {
         this.repositoryPlatformFactory = repositoryPlatformFactory;
         this.agentSessionService = agentSessionService;
         this.botService = botService;
@@ -142,6 +146,7 @@ public class BotWebhookService {
         this.workflowSelectionService = workflowSelectionService;
         this.issueWorkflowOrchestrator = issueWorkflowOrchestrator;
         this.prOutcomeService = prOutcomeService;
+        this.reviewStateService = reviewStateService;
     }
 
     /**
@@ -176,6 +181,9 @@ public class BotWebhookService {
             return CompletableFuture.completedFuture(false);
         }
         acknowledgePullRequest(bot, payload, trigger);
+        if (trigger == WebhookEventKind.PR_OPENED) {
+            updateReviewStateOnReopen(bot, payload);
+        }
         try {
             boolean reviewed = prWorkflowOrchestrator.runAll(bot, payload, trigger).stream()
                     .map(PrWorkflowRun::getStatus)
@@ -569,6 +577,7 @@ public class BotWebhookService {
      * test suites on PR close would otherwise accumulate silently.</p>
      */
     public void handlePrClosed(Bot bot, WebhookPayload payload) {
+        updateReviewStateOnClose(bot, payload);
         try {
             if (PrWorkflowOrchestrator.isWorkflowEnabled(bot, ReviewWorkflow.KEY, workflowSelectionService)) {
                 var hints = Map.of(ReviewWorkflow.HINT_REVIEW_ACTION, ReviewWorkflow.ACTION_PR_CLOSED);
@@ -607,11 +616,44 @@ public class BotWebhookService {
      * review the reopen may trigger is dispatched separately.
      */
     public void handlePrReopened(Bot bot, WebhookPayload payload) {
+        updateReviewStateOnReopen(bot, payload);
         try {
             prOutcomeService.reopened(bot, payload);
         } catch (RuntimeException e) {
             log.warn("[Bot '{}'] Could not record that the pull request was reopened: {}", bot.getName(),
                     e.toString());
+        }
+    }
+
+    private void updateReviewStateOnClose(Bot bot, WebhookPayload payload) {
+        updateReviewStateLifecycle(bot, payload, true);
+    }
+
+    private void updateReviewStateOnReopen(Bot bot, WebhookPayload payload) {
+        updateReviewStateLifecycle(bot, payload, false);
+    }
+
+    private void updateReviewStateLifecycle(Bot bot, WebhookPayload payload, boolean closed) {
+        if (bot.getId() == null || payload.getRepository() == null
+                || payload.getRepository().getOwner() == null || payload.getPullRequest() == null
+                || payload.getPullRequest().getNumber() == null) {
+            return;
+        }
+        String owner = payload.getRepository().getOwner().getLogin();
+        String repo = payload.getRepository().getName();
+        Long prNumber = payload.getPullRequest().getNumber();
+        if (owner == null || repo == null) {
+            return;
+        }
+        try {
+            if (closed) {
+                reviewStateService.markPrClosed(bot.getId(), owner, repo, prNumber, Instant.now());
+            } else {
+                reviewStateService.markPrReopened(bot.getId(), owner, repo, prNumber);
+            }
+        } catch (RuntimeException e) {
+            log.warn("[Bot '{}'] Failed to update review-state lifecycle for PR #{}: {}",
+                    bot.getName(), prNumber, e.getMessage());
         }
     }
 
