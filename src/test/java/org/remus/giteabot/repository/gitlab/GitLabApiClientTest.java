@@ -595,8 +595,11 @@ class GitLabApiClientTest {
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(jsonPath("$.body").value("Summary"))
                 .andRespond(withSuccess());
-        server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/request_changes"))
+        // GitLab has no request-changes endpoint; the action is a note holding the
+        // /request_changes quick action (see GitLabApiClient.postReviewAction).
+        server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/notes"))
                 .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.body").value("/request_changes"))
                 .andRespond(withSuccess());
 
         ReviewPublicationResult result = client.publishInlineReview("owner", "repo", 7L, snapshot,

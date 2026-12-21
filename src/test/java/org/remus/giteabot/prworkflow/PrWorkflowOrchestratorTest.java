@@ -623,6 +623,7 @@ class PrWorkflowOrchestratorTest {
                 keyed("agentic-review", PrWorkflowCategory.REVIEW),
                 keyed("e2e-test", PrWorkflowCategory.TESTING));
         Bot bot = new Bot();
+        withIntegrations(bot);
         bot.setId(1L);
 
         orchestrator.run(bot, payloadFor("o", "r", 5), "agentic-review");
@@ -644,6 +645,7 @@ class PrWorkflowOrchestratorTest {
                 keyed("review", PrWorkflowCategory.REVIEW),
                 keyed("e2e-test", PrWorkflowCategory.TESTING));
         Bot bot = new Bot();
+        withIntegrations(bot);
         bot.setId(1L);
 
         orchestrator.run(bot, payloadFor("o", "r", 6), "e2e-test");
@@ -661,6 +663,7 @@ class PrWorkflowOrchestratorTest {
                 keyed("review", PrWorkflowCategory.REVIEW),
                 keyed("agentic-review", PrWorkflowCategory.REVIEW));
         Bot bot = new Bot();
+        withIntegrations(bot);
         bot.setId(1L);
 
         orchestrator.run(bot, payloadFor("o", "r", 7), "review", java.util.Map.of("conversation", "yes"));

@@ -6,7 +6,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.repository.gitea.model.GiteaReview;
 import org.remus.giteabot.repository.gitea.model.GiteaReviewComment;
 import org.remus.giteabot.repository.model.DiffSide;
-import org.remus.giteabot.repository.model.PullRequestDetails;
 import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewPublicationResult;
 import org.remus.giteabot.repository.model.ReviewPublicationResult.CommentOutcome;
@@ -50,9 +49,9 @@ final class GiteaInlineReviewPublisher {
     ReviewSnapshot snapshot(GiteaApiClient client, String owner, String repo, Long pr) {
         String diff = null;
         for (int attempt = 0; attempt < 2; attempt++) {
-            Revisions before = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
+            Revisions before = revisions(fetchRawDetails(owner, repo, pr));
             diff = client.getPullRequestDiff(owner, repo, pr);
-            Revisions after = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
+            Revisions after = revisions(fetchRawDetails(owner, repo, pr));
             if (before.complete() && before.equals(after)) {
                 return new ReviewSnapshot(before.head(), before.base(), before.mergeBase(), diff, true);
             }
@@ -77,7 +76,7 @@ final class GiteaInlineReviewPublisher {
                                 + "submitting would merge into it");
             }
             existing.forEach(r -> existingIds.add(r.getId()));
-            Revisions current = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
+            Revisions current = revisions(fetchRawDetails(owner, repo, pr));
             if (!snapshot.headSha().equals(current.head())
                     || !Objects.equals(expectedBase(snapshot), current.diffBase())) {
                 return ReviewPublicationResult.notWritten(Status.STALE_SNAPSHOT, comments,
@@ -233,14 +232,27 @@ final class GiteaInlineReviewPublisher {
         return text == null ? "" : text.replace("\r\n", "\n").strip();
     }
 
+    /**
+     * Raw pull-request details, because the provider-typed {@code PullRequestDetails} record
+     * does not carry Gitea's {@code merge_base} — which the snapshot pins as the diff base
+     * and the staleness check compares against.
+     */
     @SuppressWarnings("unchecked")
-    private static Revisions revisions(PullRequestDetails details) {
+    private Map<String, Object> fetchRawDetails(String owner, String repo, long pr) {
+        return rest.get()
+                .uri("/api/v1/repos/{owner}/{repo}/pulls/{index}", owner, repo, pr)
+                .retrieve()
+                .body(Map.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Revisions revisions(Map<String, Object> details) {
         if (details == null) {
             return new Revisions(null, null, null);
         }
-        // The provider-typed details no longer carry the merge base; staleness falls back to the
-        // base-branch tip (see expectedBase).
-        return new Revisions(details.headSha(), details.baseSha(), null);
+        String head = details.get("head") instanceof Map<?, ?> h ? sha(((Map<String, Object>) h).get("sha")) : null;
+        String base = details.get("base") instanceof Map<?, ?> b ? sha(((Map<String, Object>) b).get("sha")) : null;
+        return new Revisions(head, base, sha(details.get("merge_base")));
     }
 
     private static String sha(Object value) {

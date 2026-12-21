@@ -1,8 +1,10 @@
 package org.remus.giteabot.review;
 
 import tools.jackson.core.JsonParser;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.repository.model.DiffSide;
 
@@ -22,7 +24,11 @@ import java.util.regex.Pattern;
 @Slf4j
 public final class ReviewOutputParser {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    // Jackson 3 fails readTree(parser) on trailing tokens; a bare envelope followed by a
+    // classification line (or any trailing prose) must still parse, so that is tolerated.
+    private static final ObjectMapper MAPPER = JsonMapper.builder()
+            .disable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
     private static final Pattern FENCE = Pattern.compile(
             "```[ \\t]*(?:json|review|review-json)?[ \\t]*\\r?\\n(.*?)\\r?\\n[ \\t]*```", Pattern.DOTALL);
     private static final Pattern LINE_START_BRACE = Pattern.compile("(?m)^[ \\t]*\\{");
