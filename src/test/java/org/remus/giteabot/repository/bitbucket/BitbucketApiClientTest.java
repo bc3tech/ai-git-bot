@@ -433,7 +433,7 @@ class BitbucketApiClientTest {
     void getReviewSnapshot_isSummaryOnlyAndInlinePublicationIsUnsupportedWithoutWrites() {
         RestClient.Builder builder = RestClient.builder().baseUrl("https://api.bitbucket.org/2.0");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        BitbucketApiClient client = new BitbucketApiClient(builder.build(), creds());
+        BitbucketApiClient client = new BitbucketApiClient(builder.build(), CLONE_URL);
         server.expect(requestTo(
                         "https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests/7/diff"))
                 .andExpect(method(HttpMethod.GET))

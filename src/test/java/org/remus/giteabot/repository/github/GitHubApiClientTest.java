@@ -477,9 +477,9 @@ class GitHubApiClientTest {
     // ==== ported during upstream rebase ====
     @Test
     void getReviewSnapshot_retriesChangedHeadAndReturnsConsistentSnapshot() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitHubApiClient client = new GitHubApiClient(builder.build(), CREDS);
+        GitHubApiClient client = new GitHubApiClient(builder.build());
 
         server.expect(requestTo("https://api.github.com/repos/owner/repo/pulls/7"))
                 .andExpect(method(HttpMethod.GET))
@@ -515,9 +515,9 @@ class GitHubApiClientTest {
 
     @Test
     void publishInlineReview_sendsCommitBoundCommentsAndMapsConfirmation() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitHubApiClient client = new GitHubApiClient(builder.build(), CREDS);
+        GitHubApiClient client = new GitHubApiClient(builder.build());
         ReviewSnapshot snapshot = new ReviewSnapshot("head-sha", "base-sha", null, "diff", true);
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "src/A.java", "src/A.java",
                 DiffSide.NEW, 12, null, 12, "Fix this line");
@@ -544,9 +544,9 @@ class GitHubApiClientTest {
 
     @Test
     void publishInlineReview_returnsRejectedForClientError() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitHubApiClient client = new GitHubApiClient(builder.build(), CREDS);
+        GitHubApiClient client = new GitHubApiClient(builder.build());
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "src/A.java", null,
                 DiffSide.OLD, 4, 4, null, "Removed line");
         server.expect(requestTo("https://api.github.com/repos/owner/repo/pulls/7/reviews"))
@@ -564,9 +564,9 @@ class GitHubApiClientTest {
 
     @Test
     void publishInlineReview_returnsUnknownForServerErrorWithoutRetrying() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitHubApiClient client = new GitHubApiClient(builder.build(), CREDS);
+        GitHubApiClient client = new GitHubApiClient(builder.build());
         server.expect(requestTo("https://api.github.com/repos/owner/repo/pulls/7/reviews"))
                 .andExpect(method(HttpMethod.POST))
                 .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));

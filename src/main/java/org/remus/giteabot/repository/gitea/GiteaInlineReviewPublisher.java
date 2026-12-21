@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.repository.gitea.model.GiteaReview;
 import org.remus.giteabot.repository.gitea.model.GiteaReviewComment;
 import org.remus.giteabot.repository.model.DiffSide;
+import org.remus.giteabot.repository.model.PullRequestDetails;
 import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewPublicationResult;
 import org.remus.giteabot.repository.model.ReviewPublicationResult.CommentOutcome;
@@ -49,9 +50,9 @@ final class GiteaInlineReviewPublisher {
     ReviewSnapshot snapshot(GiteaApiClient client, String owner, String repo, Long pr) {
         String diff = null;
         for (int attempt = 0; attempt < 2; attempt++) {
-            Revisions before = revisions(client.getPullRequestDetails(owner, repo, pr));
+            Revisions before = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
             diff = client.getPullRequestDiff(owner, repo, pr);
-            Revisions after = revisions(client.getPullRequestDetails(owner, repo, pr));
+            Revisions after = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
             if (before.complete() && before.equals(after)) {
                 return new ReviewSnapshot(before.head(), before.base(), before.mergeBase(), diff, true);
             }
@@ -76,7 +77,7 @@ final class GiteaInlineReviewPublisher {
                                 + "submitting would merge into it");
             }
             existing.forEach(r -> existingIds.add(r.getId()));
-            Revisions current = revisions(client.getPullRequestDetails(owner, repo, pr));
+            Revisions current = revisions(client.getPullRequestDetails(owner, repo, pr).orElse(null));
             if (!snapshot.headSha().equals(current.head())
                     || !Objects.equals(expectedBase(snapshot), current.diffBase())) {
                 return ReviewPublicationResult.notWritten(Status.STALE_SNAPSHOT, comments,
@@ -233,10 +234,13 @@ final class GiteaInlineReviewPublisher {
     }
 
     @SuppressWarnings("unchecked")
-    private static Revisions revisions(Map<String, Object> details) {
-        String head = details.get("head") instanceof Map<?, ?> h ? sha(((Map<String, Object>) h).get("sha")) : null;
-        String base = details.get("base") instanceof Map<?, ?> b ? sha(((Map<String, Object>) b).get("sha")) : null;
-        return new Revisions(head, base, sha(details.get("merge_base")));
+    private static Revisions revisions(PullRequestDetails details) {
+        if (details == null) {
+            return new Revisions(null, null, null);
+        }
+        // The provider-typed details no longer carry the merge base; staleness falls back to the
+        // base-branch tip (see expectedBase).
+        return new Revisions(details.headSha(), details.baseSha(), null);
     }
 
     private static String sha(Object value) {

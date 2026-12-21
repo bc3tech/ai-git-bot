@@ -14,6 +14,7 @@ import org.remus.giteabot.repository.github.model.GitHubReview;
 import org.remus.giteabot.repository.github.model.GitHubReviewComment;
 import org.remus.giteabot.repository.github.model.GitHubTree;
 import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.DiffSide;
 import org.remus.giteabot.repository.model.IssueComment;
 import org.remus.giteabot.repository.model.IssueDetails;
 import org.remus.giteabot.repository.model.PostReviewAction;
@@ -23,7 +24,10 @@ import org.remus.giteabot.repository.model.PullRequestHead;
 import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 import org.remus.giteabot.repository.model.RepositoryUser;
 import org.remus.giteabot.repository.model.Review;
+import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewComment;
+import org.remus.giteabot.repository.model.ReviewPublicationResult;
+import org.remus.giteabot.repository.model.ReviewSnapshot;
 import org.remus.giteabot.repository.model.WorkflowDispatchRequest;
 import org.remus.giteabot.repository.model.WorkflowRunStatus;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -195,9 +199,9 @@ public class GitHubApiClient implements RepositoryApiClient {
     public ReviewSnapshot getReviewSnapshot(String owner, String repo, Long pullNumber) {
         String diff = null;
         for (int attempt = 0; attempt < 2; attempt++) {
-            Map<String, Object> before = getPullRequestDetails(owner, repo, pullNumber);
-            String headSha = nestedString(before, "head", "sha");
-            String baseSha = nestedString(before, "base", "sha");
+            PullRequestDetails before = getPullRequestDetails(owner, repo, pullNumber).orElse(null);
+            String headSha = before != null ? before.headSha() : null;
+            String baseSha = before != null ? before.baseSha() : null;
             diff = restClient.get()
                     .uri("/repos/{owner}/{repo}/pulls/{pull_number}", owner, repo, pullNumber)
                     .header("Accept", "application/vnd.github.v3.diff")
@@ -206,8 +210,8 @@ public class GitHubApiClient implements RepositoryApiClient {
             if (headSha == null) {
                 break;
             }
-            Map<String, Object> after = getPullRequestDetails(owner, repo, pullNumber);
-            if (headSha.equals(nestedString(after, "head", "sha"))) {
+            PullRequestDetails after = getPullRequestDetails(owner, repo, pullNumber).orElse(null);
+            if (after != null && headSha.equals(after.headSha())) {
                 return new ReviewSnapshot(headSha, baseSha, null, diff, true);
             }
         }
@@ -253,14 +257,6 @@ public class GitHubApiClient implements RepositoryApiClient {
             return ReviewPublicationResult.unknown(requested,
                     "Could not determine whether GitHub published the inline review: " + e.getMessage());
         }
-    }
-
-    private static String nestedString(Map<String, Object> data, String parent, String field) {
-        if (data == null || !(data.get(parent) instanceof Map<?, ?> nested)) {
-            return null;
-        }
-        Object value = nested.get(field);
-        return value instanceof String string ? string : null;
     }
 
     @Override

@@ -167,7 +167,7 @@ class AgentReviewWorkflowTest {
         AgentReviewWorkflow wf = workflow();
         assertTrue(wf.supersedesReviews(java.util.Map.of()));
         assertFalse(wf.supersedesReviews(java.util.Map.of(
-                org.remus.giteabot.prworkflow.PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "why?")));
+                PrWorkflowContext.HINT_AGENTIC_REVIEW_CLARIFICATION, "why?")));
     }
 
     @Test

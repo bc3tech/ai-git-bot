@@ -2,13 +2,12 @@ package org.remus.giteabot.repository.gitea;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.remus.giteabot.repository.PostReviewAction;
 import org.remus.giteabot.repository.model.DiffSide;
-import org.remus.giteabot.repository.model.RepositoryCredentials;
 import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewPublicationResult;
 import org.remus.giteabot.repository.model.ReviewPublicationResult.Delivery;
 import org.remus.giteabot.repository.model.ReviewPublicationResult.Status;
+import org.remus.giteabot.repository.model.PostReviewAction;
 import org.remus.giteabot.repository.model.ReviewSnapshot;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -28,9 +27,8 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 class GiteaInlineReviewPublisherTest {
 
-    private static final RepositoryCredentials CREDS =
-            RepositoryCredentials.of("https://gitea.example.com", "https://gitea.example.com", "token");
-    private static final String PR = CREDS.baseUrl() + "/api/v1/repos/o/r/pulls/7";
+    private static final String BASE_URL = "https://gitea.example.com";
+    private static final String PR = BASE_URL + "/api/v1/repos/o/r/pulls/7";
     private static final String REVIEWS = PR + "/reviews";
     private static final String LIST = REVIEWS + "?page=1&limit=50";
     private static final String DETAILS = "{\"head\":{\"sha\":\"h1\"},\"base\":{\"sha\":\"b1\"},\"merge_base\":\"m1\"}";
@@ -46,9 +44,9 @@ class GiteaInlineReviewPublisherTest {
 
     @BeforeEach
     void setUp() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         server = MockRestServiceServer.bindTo(builder).build();
-        client = new GiteaApiClient(builder.build(), CREDS);
+        client = new GiteaApiClient(builder.build());
     }
 
     @Test

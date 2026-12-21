@@ -198,28 +198,13 @@ public class ReviewWorkflow implements PrWorkflow {
 
         context.requireActive("before invoking CodeReviewService.reviewPullRequest");
 
-        CodeReviewService.ReviewRun run = codeReviewServiceFactory.create(bot, repositoryClient,
+        boolean reviewed = codeReviewServiceFactory.create(bot, repositoryClient,
                         maxDiffCharsPerChunk, maxDiffChunks, retryTruncatedChunkChars, excludedFilePatterns)
-                .runReview(payload, null, context::requireActive);
-        boolean reviewed = run.reviewed();
+                .reviewPullRequest(payload, null, postReviewAction);
 
-        context.appendStep("review",
-                reviewed ? "Posted review for PR" : "Skipped — no diff or no eligible content");
-
-        if (reviewed && !run.actionAllowed()) {
-            context.appendStep("post-review-action",
-                    "Skipped — a pending review blocks submitting the post-review action");
-        } else if (reviewed && bot.getGitIntegration() != null) {
-            context.requireActive("before posting post-review action");
-
-            String owner = payload.getRepository().getOwner().getLogin();
-            String repo = payload.getRepository().getName();
-            Long prNumber = payload.getPullRequest().getNumber();
-            repositoryClient.postReviewAction(owner, repo, prNumber,
-                    bot.getGitIntegration().getPostReviewAction());
-            context.appendStep("post-review-action",
-                    "Forwarded post-review action: " + bot.getGitIntegration().getPostReviewAction());
-        }
+        context.appendStep("review", !reviewed ? "Skipped — no diff or no eligible content"
+                : postReviewAction == PostReviewAction.NONE ? "Posted review comment for PR"
+                : "Posted review for PR with post-review action " + postReviewAction);
 
         return reviewed
                 ? WorkflowResult.success("Review posted")

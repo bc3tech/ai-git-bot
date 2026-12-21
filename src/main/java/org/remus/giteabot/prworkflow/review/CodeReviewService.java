@@ -1,25 +1,33 @@
-package org.remus.giteabot.review;
+package org.remus.giteabot.prworkflow.review;
 
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
 import org.remus.giteabot.ai.AiClient;
-import org.remus.giteabot.ai.AiMessage;
+import org.remus.giteabot.ai.model.AiMessage;
+import org.remus.giteabot.ai.model.ChatTurn;
+import org.remus.giteabot.ai.model.StopReason;
+import org.remus.giteabot.config.BotLanguages;
 import org.remus.giteabot.config.ReviewConfigProperties;
-import org.remus.giteabot.gitea.model.WebhookPayload;
-import org.remus.giteabot.prworkflow.WorkflowCancelledException;
-import org.remus.giteabot.repository.PostReviewAction;
+import org.remus.giteabot.event.model.BotIdentity;
+import org.remus.giteabot.event.model.WebhookPayload;
+import org.remus.giteabot.notification.CommentAcknowledgement;
+import org.remus.giteabot.prworkflow.review.enrichment.PrContextEnricher;
 import org.remus.giteabot.repository.RepositoryApiClient;
+import org.remus.giteabot.repository.model.CommentId;
+import org.remus.giteabot.repository.model.PostReviewAction;
+import org.remus.giteabot.repository.model.RepositoryUser;
 import org.remus.giteabot.repository.model.Review;
 import org.remus.giteabot.repository.model.ReviewComment;
-import org.remus.giteabot.repository.model.ReviewPublicationResult;
-import org.remus.giteabot.repository.model.ReviewSnapshot;
-import org.remus.giteabot.review.enrichment.PrContextEnricher;
-import org.remus.giteabot.session.ReviewSession;
 import org.remus.giteabot.session.SessionService;
+import org.remus.giteabot.session.entity.ReviewSession;
+import org.remus.giteabot.util.BotMention;
+import org.remus.giteabot.util.GlobSet;
+import org.remus.giteabot.util.Globs;
 import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * Core code-review business logic.  Not a Spring-managed singleton — instances
@@ -34,20 +42,24 @@ public class CodeReviewService {
     private final RepositoryApiClient repositoryClient;
     private final AiClient aiClient;
     private final SessionService sessionService;
-    private final String botUsername;
+    /** The account the bot's Git integration authenticates as, by repository owner. */
+    private final Function<String, RepositoryUser> botAccount;
     private final String sessionPromptKey;
     private final String reviewSystemPrompt;
     private final PrContextEnricher contextEnricher;
     private final int maxDiffCharsPerChunk;
     private final int maxDiffChunks;
     private final int retryTruncatedChunkChars;
-    private final List<String> excludedFilePatterns;
+    private final GlobSet excludedFiles;
+    /** The bot's response language (#688): the fixed texts of posted comments; {@code null} = English. */
+    private final String language;
 
     public CodeReviewService(RepositoryApiClient repositoryClient, AiClient aiClient,
-                             SessionService sessionService, String botUsername, ReviewConfigProperties reviewConfig,
+                             SessionService sessionService, Function<String, RepositoryUser> botAccount,
+                             ReviewConfigProperties reviewConfig,
                              String sessionPromptKey, String reviewSystemPrompt,
                              int maxDiffCharsPerChunk, int maxDiffChunks, int retryTruncatedChunkChars,
-                             String excludedFilePatterns) {
+                             String excludedFilePatterns, String language) {
         if (sessionPromptKey == null || sessionPromptKey.isBlank()) {
             throw new IllegalArgumentException("Session prompt key is required");
         }
@@ -57,14 +69,29 @@ public class CodeReviewService {
         this.repositoryClient = repositoryClient;
         this.aiClient = aiClient;
         this.sessionService = sessionService;
-        this.botUsername = botUsername;
+        this.botAccount = botAccount;
         this.sessionPromptKey = sessionPromptKey;
         this.reviewSystemPrompt = reviewSystemPrompt;
         this.contextEnricher = new PrContextEnricher(repositoryClient, reviewConfig);
         this.maxDiffCharsPerChunk = maxDiffCharsPerChunk;
         this.maxDiffChunks = maxDiffChunks;
         this.retryTruncatedChunkChars = retryTruncatedChunkChars;
-        this.excludedFilePatterns = DiffFileFilter.parsePatterns(excludedFilePatterns);
+        this.excludedFiles = GlobSet.ofValid(Globs.splitList(excludedFilePatterns),
+                problem -> log.warn("Ignoring excluded file pattern. {}", problem));
+        this.language = language;
+    }
+
+    /** A fixed text of a posted comment in the bot's response language. */
+    private String text(String key, Object... args) {
+        return BotLanguages.text(language, key, args);
+    }
+
+    private String emptyReview() {
+        return "⚠️ *" + text("review.classic.emptyReview") + "*";
+    }
+
+    private String emptyResponse() {
+        return "⚠️ *" + text("review.classic.emptyResponse") + "*";
     }
 
     /**
@@ -73,32 +100,17 @@ public class CodeReviewService {
      */
     private String fetchFilteredDiff(String owner, String repo, Long prNumber) {
         String diff = repositoryClient.getPullRequestDiff(owner, repo, prNumber);
-        return DiffFileFilter.filter(diff, excludedFilePatterns);
+        return DiffFileFilter.filter(diff, excludedFiles);
     }
 
-    public boolean reviewPullRequest(WebhookPayload payload, String promptName) {
-        return runReview(payload, promptName, ReviewFence.NONE).reviewed();
-    }
-
-    /**
-     * Outcome of a generated review.
+                                                                                                                                            /**
+     * Reviews the pull request's diff and posts the review, submitted with {@code action} as the
+     * bot's review state.
      *
-     * @param reviewed      whether a review was produced and delivered
-     * @param actionAllowed whether the caller may still submit the configured post-review action;
-     *                      false when submitting it would consume a pending review the bot owns
+     * @return {@code true} when a review was posted, {@code false} when there was no diff to review
+     * @throws RuntimeException when the review failed, e.g. because every AI call failed
      */
-    public record ReviewRun(boolean reviewed, boolean actionAllowed) {
-        static final ReviewRun SKIPPED = new ReviewRun(false, false);
-    }
-
-    /**
-     * Reviews the pull request and publishes findings as inline comments where the provider and the
-     * diff allow it, with a concise summary for everything else.
-     *
-     * @param fence checked before every AI call, session write and remote write; a cancelled run
-     *              propagates its {@link WorkflowCancelledException} instead of being reported as a failure
-     */
-    public ReviewRun runReview(WebhookPayload payload, String promptName, ReviewFence fence) {
+    public boolean reviewPullRequest(WebhookPayload payload, String promptName, PostReviewAction action) {
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
         Long prNumber = payload.getPullRequest().getNumber();
@@ -108,15 +120,13 @@ public class CodeReviewService {
         log.info("Starting code review for PR #{} '{}' in {}/{}, prompt={}", prNumber, prTitle, owner, repo, promptName);
 
         try {
-            ReviewSnapshot snapshot = ReviewPublicationService.snapshot(repositoryClient, owner, repo, prNumber);
-            String diff = DiffFileFilter.filter(snapshot.diff(), excludedFilePatterns);
+            String diff = fetchFilteredDiff(owner, repo, prNumber);
             if (diff == null || diff.isBlank()) {
                 log.warn("No diff found for PR #{} in {}/{}", prNumber, owner, repo);
-                return ReviewRun.SKIPPED;
+                return false;
             }
-            snapshot = snapshot.withDiff(diff);
 
-            String systemPrompt = reviewSystemPrompt + ReviewOutputInstructions.standard();
+            String systemPrompt = reviewSystemPrompt;
 
             // Build enriched context for better review quality
             String headRef = resolveHeadRef(payload);
@@ -124,16 +134,26 @@ public class CodeReviewService {
 
             ReviewSession session = sessionService.getOrCreateSession(owner, repo, prNumber, sessionPromptKey);
 
-            ReviewDocument document;
-            String sessionUserMessage;
+            String review;
             if (session.getMessages().isEmpty()) {
                 // Initial review: use the chunked diff review with enriched context
                 log.debug("LLM request [reviewDiff] for PR #{}: systemPrompt length={}, prTitle='{}', prBody length={}, diff length={}, additionalContext length={}",
-                        prNumber, systemPrompt.length(), prTitle,
+                        prNumber, systemPrompt != null ? systemPrompt.length() : 0, prTitle,
                         prBody != null ? prBody.length() : 0, diff.length(),
                         additionalContext != null ? additionalContext.length() : 0);
-                document = reviewDiffWithChunking(prTitle, prBody, diff, systemPrompt, additionalContext, fence);
-                sessionUserMessage = buildPrSummaryMessage(prTitle, prBody);
+                review = reviewDiffWithChunking(prTitle, prBody, diff, systemPrompt, additionalContext);
+                log.debug("LLM response [reviewDiff] for PR #{}: length={}, preview='{}'",
+                        prNumber, review.length(),
+                        review.substring(0, Math.min(review.length(), 500)));
+
+                if (review == null || review.isBlank()) {
+                    review = emptyReview();
+                }
+
+                // Store a summary user message and the review in the session
+                String userSummary = buildPrSummaryMessage(prTitle, prBody);
+                sessionService.addMessage(session, "user", userSummary);
+                sessionService.addMessage(session, "assistant", review);
             } else {
                 // PR was updated: use conversation history with the current diff and enriched context
                 String updateMessage = buildPrUpdateMessage(prTitle, diff);
@@ -144,63 +164,43 @@ public class CodeReviewService {
                         : updateMessage + "\n\n**Additional Context:**\n" + additionalContext;
 
                 log.debug("LLM request [chat/update] for PR #{}: history size={}, modelInput length={}, systemPrompt length={}",
-                        prNumber, history.size(), modelInput.length(), systemPrompt.length());
-                fence.requireActive("before requesting the updated review");
-                String review = aiClient.chat(history, modelInput, systemPrompt, null);
+                        prNumber, history.size(), modelInput.length(),
+                        systemPrompt != null ? systemPrompt.length() : 0);
+                review = ask(history, modelInput, systemPrompt, emptyReview());
                 log.debug("LLM response [chat/update] for PR #{}: length={}, preview='{}'",
-                        prNumber, review != null ? review.length() : 0,
-                        review != null ? review.substring(0, Math.min(review.length(), 500)) : "null");
-                document = ReviewOutputParser.parse(review).document();
-                sessionUserMessage = updateMessage;
+                        prNumber, review.length(), review.substring(0, Math.min(review.length(), 500)));
+
+                sessionService.addMessage(session, "user", updateMessage);
+                sessionService.addMessage(session, "assistant", review);
             }
 
-            if (document.isEmpty()) {
-                document = ReviewDocument.text(EMPTY_REVIEW);
-            }
 
-            // Conversational follow-ups read this history, so store the readable rendering.
-            fence.requireActive("before storing the review in the session");
-            sessionService.addMessage(session, "user", sessionUserMessage);
-            sessionService.addMessage(session, "assistant",
-                    ReviewPublicationService.render(document.summary(), document.findings(), false));
 
-            ReviewPublicationService.Outcome outcome = ReviewPublicationService.publish(repositoryClient,
-                    owner, repo, prNumber, snapshot, document, PostReviewAction.NONE, this::formatReviewComment,
-                    fence);
+            String commentBody = formatReviewComment(review);
+            repositoryClient.postReview(owner, repo, prNumber, commentBody, action);
 
             // Compact context window to reduce memory/token usage for subsequent calls
             sessionService.compactContextWindow(session);
 
-            log.info("Code review completed for PR #{} in {}/{} (inline {}: {}/{} confirmed)", prNumber, owner, repo,
-                    outcome.inlineStatus(), outcome.inlineConfirmed(), outcome.inlineRequested());
-            return new ReviewRun(outcome.delivered(),
-                    outcome.inlineStatus() != ReviewPublicationResult.Status.PENDING_CONFLICT);
-        } catch (WorkflowCancelledException e) {
-            throw e;
+            log.info("Code review completed for PR #{} in {}/{}", prNumber, owner, repo);
+            return true;
         } catch (Exception e) {
-            log.error("Code review failed for PR #{} in {}/{}: {}", prNumber, owner, repo, e.getMessage(), e);
-            return ReviewRun.SKIPPED;
+            log.error("Code review failed for PR #{} in {}/{}: {}", prNumber, owner, repo, e.getMessage());
+            throw e;
         }
     }
-
-    private static final String EMPTY_REVIEW = "⚠️ *The review feedback was empty or could not be generated.*";
 
     public void handleBotCommand(WebhookPayload payload, String promptName) {
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
         Long prNumber = payload.getIssue().getNumber();
-        Long commentId = payload.getComment().getId();
+        CommentId commentId = payload.getComment().getId();
         String commentBody = payload.getComment().getBody();
 
         log.info("Handling bot command in comment #{} for PR #{} in {}/{}", commentId, prNumber, owner, repo);
 
         try {
-            // Add eyes reaction to acknowledge the comment
-            try {
-                repositoryClient.addReaction(owner, repo, commentId, "eyes");
-            } catch (Exception e) {
-                log.warn("Failed to add reaction to comment #{}: {}", commentId, e.getMessage());
-            }
+            CommentAcknowledgement.acknowledge(repositoryClient, owner, repo, commentId);
 
             String systemPrompt = reviewSystemPrompt;
 
@@ -231,14 +231,9 @@ public class CodeReviewService {
                     systemPrompt != null ? systemPrompt.length() : 0);
             log.debug("LLM request [chat/botCommand] user message: '{}'",
                     commentBody.substring(0, Math.min(commentBody.length(), 500)));
-            String response = aiClient.chat(history, messageForAi, systemPrompt, null);
+            String response = ask(history, messageForAi, systemPrompt, emptyResponse());
             log.debug("LLM response [chat/botCommand] for PR #{}: length={}, preview='{}'",
-                    prNumber, response != null ? response.length() : 0,
-                    response != null ? response.substring(0, Math.min(response.length(), 500)) : "null");
-
-            if (response == null || response.strip().isEmpty()) {
-                response = "⚠️ *The response was empty or could not be generated.*";
-            }
+                    prNumber, response.length(), response.substring(0, Math.min(response.length(), 500)));
 
             // Store messages in session
             sessionService.addMessage(session, "user", commentBody);
@@ -254,7 +249,7 @@ public class CodeReviewService {
             log.info("Bot command handled for comment #{} on PR #{} in {}/{}", commentId, prNumber, owner, repo);
         } catch (Exception e) {
             log.error("Failed to handle bot command for comment #{} on PR #{} in {}/{}: {}",
-                    commentId, prNumber, owner, repo, e.getMessage(), e);
+                    commentId, prNumber, owner, repo, e.getMessage());
             if (e instanceof RuntimeException runtimeException) {
                 throw runtimeException;
             }
@@ -303,7 +298,7 @@ public class CodeReviewService {
         String owner = payload.getRepository().getOwner().getLogin();
         String repo = payload.getRepository().getName();
         Long prNumber = resolvePrNumber(payload);
-        Long commentId = payload.getComment().getId();
+        CommentId commentId = payload.getComment().getId();
         String commentBody = payload.getComment().getBody();
         String filePath = payload.getComment().getPath();
         String diffHunk = payload.getComment().getDiffHunk();
@@ -313,12 +308,7 @@ public class CodeReviewService {
                 commentId, filePath, prNumber, owner, repo);
 
         try {
-            // Add eyes reaction to acknowledge the comment
-            try {
-                repositoryClient.addReaction(owner, repo, commentId, "eyes");
-            } catch (Exception e) {
-                log.warn("Failed to add reaction to inline comment #{}: {}", commentId, e.getMessage());
-            }
+            CommentAcknowledgement.acknowledge(repositoryClient, owner, repo, commentId);
 
             String systemPrompt = reviewSystemPrompt;
 
@@ -355,7 +345,7 @@ public class CodeReviewService {
                         "I've reviewed the pull request context. How can I help you?");
             }
 
-            var formattedResponse = buildInlineCommentAndSend(filePath, diffHunk, commentBody, session, systemPrompt, null);
+            var formattedResponse = buildInlineCommentAndSend(filePath, diffHunk, commentBody, session, systemPrompt);
             if (line != null && line > 0) {
                 try {
                     repositoryClient.postInlineReviewComment(owner, repo, prNumber,
@@ -375,11 +365,12 @@ public class CodeReviewService {
                     commentId, prNumber, owner, repo);
         } catch (Exception e) {
             log.error("Failed to handle inline comment #{} on PR #{} in {}/{}: {}",
-                    commentId, prNumber, owner, repo, e.getMessage(), e);
+                    commentId, prNumber, owner, repo, e.getMessage());
+            throw e;
         }
     }
 
-    private String buildInlineCommentAndSend(String filePath, String diffHunk, String commentBody, ReviewSession session, String systemPrompt, String modelOverride) {
+    private String buildInlineCommentAndSend(String filePath, String diffHunk, String commentBody, ReviewSession session, String systemPrompt) {
         // Build context message with file/code context
         String contextMessage = buildInlineCommentContext(filePath, diffHunk, commentBody);
 
@@ -390,14 +381,9 @@ public class CodeReviewService {
                 systemPrompt != null ? systemPrompt.length() : 0);
         log.debug("LLM request [chat/inline] user message: '{}'",
                 contextMessage.substring(0, Math.min(contextMessage.length(), 500)));
-        String response = aiClient.chat(history, contextMessage, systemPrompt, modelOverride);
+        String response = ask(history, contextMessage, systemPrompt, emptyResponse());
         log.debug("LLM response [chat/inline] for file '{}': length={}, preview='{}'",
-                filePath, response != null ? response.length() : 0,
-                response != null ? response.substring(0, Math.min(response.length(), 500)) : "null");
-
-        if (response == null || response.strip().isEmpty()) {
-            response = "⚠️ *The response was empty or could not be generated.*";
-        }
+                filePath, response.length(), response.substring(0, Math.min(response.length(), 500)));
 
         // Store in session
         sessionService.addMessage(session, "user", contextMessage);
@@ -420,46 +406,13 @@ public class CodeReviewService {
 
         log.info("Handling review submitted event for PR #{} in {}/{}", prNumber, owner, repo);
 
+        List<ReviewComment> botMentionComments = findBotMentionComments(owner, repo, prNumber);
+        if (botMentionComments.isEmpty()) {
+            return;
+        }
+
         try {
             String systemPrompt = reviewSystemPrompt;
-
-            // Fetch all reviews for the PR to find the latest one
-            List<Review> reviews = repositoryClient.getReviews(owner, repo, prNumber);
-            if (reviews.isEmpty()) {
-                log.warn("No reviews found for PR #{} in {}/{}", prNumber, owner, repo);
-                return;
-            }
-
-            // Take the latest review (highest ID)
-            Review latestReview = reviews.stream()
-                    .reduce((a, b) -> (b.getId() != null && (a.getId() == null || b.getId() > a.getId())) ? b : a)
-                    .orElse(null);
-
-            if (latestReview.getId() == null) {
-                log.warn("No valid review found for PR #{} in {}/{}", prNumber, owner, repo);
-                return;
-            }
-
-            log.info("Processing latest review #{} for PR #{} in {}/{}", latestReview.getId(), prNumber, owner, repo);
-
-            // Fetch comments for this review
-            List<ReviewComment> comments = repositoryClient.getReviewComments(
-                    owner, repo, prNumber, latestReview.getId());
-
-            // Filter for comments that mention the bot, excluding the bot's own comments
-            String botAlias = (botUsername != null && !botUsername.isBlank()) ? "@" + botUsername : "";
-            List<ReviewComment> botMentionComments = comments.stream()
-                    .filter(c -> c.getBody() != null && c.getBody().contains(botAlias))
-                    .filter(c -> !isBotComment(c, botUsername))
-                    .toList();
-
-            if (botMentionComments.isEmpty()) {
-                log.debug("No bot-mentioning comments in review #{} for PR #{}", latestReview.getId(), prNumber);
-                return;
-            }
-
-            log.info("Found {} bot-mentioning comment(s) in review #{} for PR #{}",
-                    botMentionComments.size(), latestReview.getId(), prNumber);
 
             // Get or create session
             ReviewSession session = sessionService.getOrCreateSession(owner, repo, prNumber, sessionPromptKey);
@@ -494,15 +447,21 @@ public class CodeReviewService {
                         "I've reviewed the pull request context. How can I help you?");
             }
 
-            // Process each bot-mentioning comment
+            // Process each bot-mentioning comment; one that fails does not stop the others
+            List<RuntimeException> failures = new ArrayList<>();
             for (ReviewComment reviewComment : botMentionComments) {
                 try {
                     processReviewComment(owner, repo, prNumber, reviewComment,
-                            session, systemPrompt, null);
-                } catch (Exception e) {
+                            session, systemPrompt);
+                } catch (RuntimeException e) {
                     log.error("Failed to process review comment #{} on PR #{} in {}/{}: {}",
                             reviewComment.getId(), prNumber, owner, repo, e.getMessage(), e);
+                    failures.add(e);
                 }
+            }
+            if (failures.size() == botMentionComments.size()) {
+                throw new IllegalStateException(
+                        "All " + failures.size() + " review comment(s) failed", failures.getLast());
             }
 
             // Compact context window after processing all comments
@@ -511,14 +470,66 @@ public class CodeReviewService {
             log.info("Review submitted event handled for PR #{} in {}/{}", prNumber, owner, repo);
         } catch (Exception e) {
             log.error("Failed to handle review submitted event for PR #{} in {}/{}: {}",
-                    prNumber, owner, repo, e.getMessage(), e);
+                    prNumber, owner, repo, e.getMessage());
+            throw e;
+        }
+    }
+
+    /**
+     * The comments of the PR's latest review that mention the bot, excluding the bot's own.
+     * Best effort: every submitted review arrives here, most of them not meant for the bot, so a
+     * Git provider failure before any mention is known is logged and treated as "no mentions"
+     * instead of failing the workflow run.
+     */
+    private List<ReviewComment> findBotMentionComments(String owner, String repo, Long prNumber) {
+        try {
+            List<Review> reviews = repositoryClient.getReviews(owner, repo, prNumber);
+            if (reviews.isEmpty()) {
+                log.warn("No reviews found for PR #{} in {}/{}", prNumber, owner, repo);
+                return List.of();
+            }
+
+            // Take the latest review (highest ID)
+            Review latestReview = reviews.stream()
+                    .reduce((a, b) -> (b.getId() != null && (a.getId() == null || b.getId() > a.getId())) ? b : a)
+                    .orElse(null);
+
+            if (latestReview.getId() == null) {
+                log.warn("No valid review found for PR #{} in {}/{}", prNumber, owner, repo);
+                return List.of();
+            }
+
+            log.info("Processing latest review #{} for PR #{} in {}/{}", latestReview.getId(), prNumber, owner, repo);
+
+            // Fetch comments for this review
+            List<ReviewComment> comments = repositoryClient.getReviewComments(
+                    owner, repo, prNumber, latestReview.getId());
+
+            // Filter for comments that mention the bot, excluding the bot's own comments
+            BotIdentity bot = new BotIdentity(botAccount.apply(owner));
+            List<ReviewComment> botMentionComments = comments.stream()
+                    .filter(c -> BotMention.isMentioned(c.getBody(), bot.alias()))
+                    .filter(c -> !bot.hasId(c.getUserId()))
+                    .toList();
+
+            if (botMentionComments.isEmpty()) {
+                log.debug("No bot-mentioning comments in review #{} for PR #{}", latestReview.getId(), prNumber);
+            } else {
+                log.info("Found {} bot-mentioning comment(s) in review #{} for PR #{}",
+                        botMentionComments.size(), latestReview.getId(), prNumber);
+            }
+            return botMentionComments;
+        } catch (RuntimeException e) {
+            log.warn("Could not look for bot mentions in the latest review of PR #{} in {}/{}: {}",
+                    prNumber, owner, repo, e.getMessage());
+            return List.of();
         }
     }
 
     private void processReviewComment(String owner, String repo, Long prNumber,
                                       ReviewComment reviewComment, ReviewSession session,
-                                      String systemPrompt, String modelOverride) {
-        Long commentId = reviewComment.getId();
+                                      String systemPrompt) {
+        CommentId commentId = reviewComment.getId();
         String filePath = reviewComment.getPath();
         String diffHunk = reviewComment.getDiffHunk();
         String commentBody = reviewComment.getBody();
@@ -526,15 +537,10 @@ public class CodeReviewService {
 
         log.info("Processing review comment #{} on file {} for PR #{}", commentId, filePath, prNumber);
 
-        // Add eyes reaction to acknowledge
-        try {
-            repositoryClient.addReaction(owner, repo, commentId, "eyes");
-        } catch (Exception e) {
-            log.warn("Failed to add reaction to review comment #{}: {}", commentId, e.getMessage());
-        }
+        CommentAcknowledgement.acknowledge(repositoryClient, owner, repo, commentId);
 
         // Build context message
-        var formattedResponse = buildInlineCommentAndSend(filePath, diffHunk, commentBody, session, systemPrompt, modelOverride);
+        var formattedResponse = buildInlineCommentAndSend(filePath, diffHunk, commentBody, session, systemPrompt);
         if (line != null && line > 0) {
             try {
                 repositoryClient.postInlineReviewComment(owner, repo, prNumber,
@@ -559,13 +565,13 @@ public class CodeReviewService {
     }
 
     String formatReviewComment(String review) {
-        return "## 🤖 AI Code Review\n\n" + review +
-                "\n\n---\n*Automated review by AI Git Bot*";
+        return "## 🤖 " + text("review.classic.title") + "\n\n" + review
+                + "\n\n---\n*" + text("review.classic.footer") + "*";
     }
 
     String formatBotResponse(String response) {
-        return "## 🤖 Bot Response\n\n" + response +
-                "\n\n---\n*Response by AI Git Bot*";
+        return "## 🤖 " + text("review.classic.responseTitle") + "\n\n" + response
+                + "\n\n---\n*" + text("review.classic.responseFooter") + "*";
     }
 
     private String buildPrSummaryMessage(String prTitle, String prBody) {
@@ -607,18 +613,6 @@ public class CodeReviewService {
     }
 
     /**
-     * Checks whether a review comment was written by the bot itself.
-     * Prevents the bot from responding to its own comments in review-submitted events.
-     */
-    private boolean isBotComment(ReviewComment comment, String botUsername) {
-        if (botUsername == null || botUsername.isBlank()) {
-            return false;
-        }
-        return comment.getUserLogin() != null
-                && botUsername.equalsIgnoreCase(comment.getUserLogin());
-    }
-
-    /**
      * Resolves the head branch ref from the webhook payload.
      * Tries PullRequest.head.ref first, then falls back to the default branch.
      */
@@ -657,13 +651,13 @@ public class CodeReviewService {
 
     /**
      * Reviews a diff by splitting it into chunks, sending each to the AI provider,
-     * and merging the structured results.
+     * and joining the results.
      */
-    private ReviewDocument reviewDiffWithChunking(String prTitle, String prBody, String diff,
-                                                  String systemPrompt, String additionalContext, ReviewFence fence) {
-        log.info("Requesting code review from AI provider model={} (via chunking)", aiClient.getModel());
+    private String reviewDiffWithChunking(String prTitle, String prBody, String diff,
+                                          String systemPrompt, String additionalContext) {
+        log.info("Requesting code review from AI provider (via chunking)");
         ChunkingResult chunkingResult = splitDiffIntoChunks(diff);
-        List<ReviewDocument> reviews = new ArrayList<>();
+        List<String> reviews = new ArrayList<>();
         int failedChunks = 0;
         Exception lastException = null;
 
@@ -672,21 +666,22 @@ public class CodeReviewService {
             int chunkNumber = i + 1;
             int totalChunks = chunkingResult.chunks().size();
 
-            fence.requireActive("before reviewing diff chunk " + chunkNumber + "/" + totalChunks);
             try {
                 String review = reviewSingleChunk(prTitle, prBody, chunk, chunkNumber, totalChunks, false,
                         systemPrompt, additionalContext);
-                reviews.add(ReviewOutputParser.parse(review).document());
-            } catch (WorkflowCancelledException e) {
-                throw e;
+
+                if (totalChunks > 1) {
+                    reviews.add(chunkHeading(chunkNumber, totalChunks) + "\n" + review);
+                } else {
+                    reviews.add(review);
+                }
             } catch (Exception e) {
                 failedChunks++;
                 lastException = e;
-                aiClient.reportError(e);
                 log.warn("Review failed for chunk {}/{}: {}", chunkNumber, totalChunks, e.getMessage());
                 if (totalChunks > 1) {
-                    reviews.add(ReviewDocument.text("_Review for diff chunk " + chunkNumber + "/" + totalChunks
-                            + " failed: " + e.getMessage() + "_"));
+                    reviews.add(chunkHeading(chunkNumber, totalChunks)
+                            + "\n_" + text("review.classic.chunkFailed", String.valueOf(e.getMessage())) + "_");
                 }
             }
         }
@@ -696,16 +691,19 @@ public class CodeReviewService {
         }
 
         if (failedChunks > 0) {
-            reviews.add(ReviewDocument.text("**Note:** " + failedChunks + " of " + chunkingResult.chunks().size()
-                    + " diff chunk(s) could not be reviewed due to API errors."));
+            reviews.add(text("review.classic.chunksFailed", String.valueOf(failedChunks),
+                    String.valueOf(chunkingResult.chunks().size())));
         }
 
         if (chunkingResult.wasTruncated()) {
-            reviews.add(ReviewDocument.text("**Warning:** review is incomplete because the diff was truncated after "
-                    + maxDiffChunks + " chunks."));
+            reviews.add(text("review.classic.truncated", String.valueOf(maxDiffChunks)));
         }
 
-        return ReviewOutputParser.merge(reviews);
+        return String.join("\n\n", reviews);
+    }
+
+    private String chunkHeading(int chunkNumber, int totalChunks) {
+        return "### " + text("review.classic.chunk", String.valueOf(chunkNumber), String.valueOf(totalChunks));
     }
 
     private String reviewSingleChunk(String prTitle, String prBody, String diffChunk, int chunkNumber, int totalChunks,
@@ -733,7 +731,21 @@ public class CodeReviewService {
                                              String systemPrompt, String additionalContext) {
         String userMessage = buildUserMessage(prTitle, prBody, diffChunk, chunkNumber, totalChunks,
                 isRetry, additionalContext);
-        return aiClient.submitReviewPrompt(systemPrompt, null, userMessage);
+        return ask(List.of(), userMessage, systemPrompt, emptyReview());
+    }
+
+    /**
+     * Asks the model for a text answer: one turn without tools. An empty answer becomes
+     * {@code emptyAnswer}, with a hint when the model used up its whole token budget.
+     */
+    private String ask(List<AiMessage> history, String message, String systemPrompt, String emptyAnswer) {
+        ChatTurn answer = aiClient.chat(history, message, List.of(), systemPrompt, null);
+        if (!answer.assistantText().isBlank()) {
+            return answer.assistantText();
+        }
+        return answer.stopReason() == StopReason.MAX_TOKENS
+                ? emptyAnswer + "\n\n_" + text("review.classic.tokenBudgetHint") + "_"
+                : emptyAnswer;
     }
 
     ChunkingResult splitDiffIntoChunks(String diff) {

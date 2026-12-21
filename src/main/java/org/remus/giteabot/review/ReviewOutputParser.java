@@ -1,9 +1,8 @@
 package org.remus.giteabot.review;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JsonParser;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.remus.giteabot.repository.model.DiffSide;
 
@@ -24,7 +23,6 @@ import java.util.regex.Pattern;
 public final class ReviewOutputParser {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final JsonFactory FACTORY = MAPPER.getFactory();
     private static final Pattern FENCE = Pattern.compile(
             "```[ \\t]*(?:json|review|review-json)?[ \\t]*\\r?\\n(.*?)\\r?\\n[ \\t]*```", Pattern.DOTALL);
     private static final Pattern LINE_START_BRACE = Pattern.compile("(?m)^[ \\t]*\\{");
@@ -203,7 +201,7 @@ public final class ReviewOutputParser {
     private static Envelope tryParseBare(String raw, int start) {
         String tail = raw.substring(start);
         if (!looksLikeEnvelope(tail)) return null;
-        try (JsonParser parser = FACTORY.createParser(tail)) {
+        try (JsonParser parser = MAPPER.createParser(tail)) {
             JsonNode node = MAPPER.readTree(parser);
             if (node == null || !node.isObject() || !isEnvelope(node)) return null;
             int end = start + (int) parser.currentLocation().getCharOffset();

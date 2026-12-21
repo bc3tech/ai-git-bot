@@ -540,9 +540,9 @@ class GitLabApiClientTest {
     // ==== ported during upstream rebase ====
     @Test
     void getReviewSnapshot_usesLatestVersionDiffsAndCommitRefs() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitLabApiClient client = new GitLabApiClient(builder.build(), CREDS);
+        GitLabApiClient client = new GitLabApiClient(builder.build());
 
         server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/versions"))
                 .andExpect(method(HttpMethod.GET))
@@ -571,9 +571,9 @@ class GitLabApiClientTest {
 
     @Test
     void publishInlineReview_postsDiscussionWithContextPositionThenSummaryAndAction() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitLabApiClient client = new GitLabApiClient(builder.build(), CREDS);
+        GitLabApiClient client = new GitLabApiClient(builder.build());
         ReviewSnapshot snapshot = new ReviewSnapshot("head", "base", "start", "diff", true);
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "new/A.java", "old/A.java",
                 DiffSide.NEW, 8, 3, 8, "Review this context");
@@ -610,9 +610,9 @@ class GitLabApiClientTest {
 
     @Test
     void publishInlineReview_returnsRejectedWhenAllWritesAreRejected() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitLabApiClient client = new GitLabApiClient(builder.build(), CREDS);
+        GitLabApiClient client = new GitLabApiClient(builder.build());
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "src/A.java", null,
                 DiffSide.NEW, 2, null, 2, "Comment");
         server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/discussions"))
@@ -633,9 +633,9 @@ class GitLabApiClientTest {
 
     @Test
     void publishInlineReview_marksCommentMisplacedWhenResponseOmitsPosition() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitLabApiClient client = new GitLabApiClient(builder.build(), CREDS);
+        GitLabApiClient client = new GitLabApiClient(builder.build());
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "src/A.java", null,
                 DiffSide.NEW, 2, null, 2, "Comment");
         server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/discussions"))
@@ -657,9 +657,9 @@ class GitLabApiClientTest {
 
     @Test
     void publishInlineReview_returnsUnknownWhenOnlyWritesHaveUncertainOutcomes() {
-        RestClient.Builder builder = RestClient.builder().baseUrl(CREDS.baseUrl());
+        RestClient.Builder builder = RestClient.builder().baseUrl(BASE_URL);
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        GitLabApiClient client = new GitLabApiClient(builder.build(), CREDS);
+        GitLabApiClient client = new GitLabApiClient(builder.build());
         ReviewAnchorComment comment = new ReviewAnchorComment("finding-1", "src/A.java", null,
                 DiffSide.NEW, 2, null, 2, "Comment");
         server.expect(requestTo("https://gitlab.example.com/api/v4/projects/owner%2Frepo/merge_requests/7/discussions"))
