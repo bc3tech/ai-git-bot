@@ -49,3 +49,16 @@ runs per target platform.
   an explicit include list; a new dependency without a whitelist entry fails the build.
 - **SBOM stage ordering**: `app-sbom` must stay before the runtime stage; CI exports
   it with `--target app-sbom`.
+- **Test runs inside the container**: the `build` stage is Alpine and ships **no
+  `git` and no `ssh-keygen`**; many tests shell out to both (workspace operations,
+  SSH key generation). CI runs on ubuntu-latest where they exist, so a container
+  test run must install them first, or ~120 tests fail with
+  `Cannot run program "git"` and the ssh-keygen-guarded tests stay skipped:
+
+  ```bash
+  podman build --target build -t ai-git-bot:testrun .
+  podman run --rm ai-git-bot:testrun sh -c \
+    "apk add --no-cache git openssh-client && mvn --batch-mode verify"
+  ```
+
+  Verified 2026-12-22 with this recipe: 5724 tests, 0 failures, 0 errors, 89 skipped.
