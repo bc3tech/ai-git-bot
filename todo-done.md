@@ -2,6 +2,27 @@
 
 Compact summaries of completed work. Newest first.
 
+- **2026-12-22 — Flyway V58 checksum mismatch blocking bot startup** (work id
+  `fix-flyway-v58-checksum`, released `local-durable`)
+  - Symptom: deployed bot refused to boot — `Migration checksum mismatch for migration
+    version 58, applied -1959102583, resolved locally 1079018433` (PostgreSQL 17).
+  - Root cause (proven): the grounded-review migration was once named
+    `V58__review_grounding_state.sql` (commit `4d0e1945`, `brandonh-msft/local-agentic-review`
+    lineage). A deployment from that lineage applied it to the home-lab DB as version 58.
+    After the rebase to `V2026_12_21_1000` (`52d05cd5`) and the renumber to
+    `V2026_12_21_1100` (`30fd41b4`), version 58 resolves to the old
+    `git_integration_token_length.sql` → permanent mismatch. Flyway 12 checksums are
+    content-only (line-based CRC32, EOL/trailing-whitespace insensitive — verified with
+    the image's own `ChecksumCalculator`; no repo version of V58 ever produced the
+    applied checksum).
+  - Fix: guarded SQL relabeled the stolen history row to version `2026.12.21.1100`
+    (version/description/script; guards: exact checksum match, no existing 1100 row,
+    all 3 grounding tables present). The real V58 (token → VARCHAR(1000)) then applied
+    fresh on next boot. Owner ran it; boot confirmed working 2026-12-22.
+  - Lesson: renaming an already-applied migration leaves the old history row keyed by
+    the old version — the checksum survives renames, so the stale row outlives the old
+    filename. Prefer adding a new version over renaming applied migrations.
+
 - **2026-12-22 — Docker build fix after the upstream/develop merge** (branch `fix/docker-build-post-merge`,
   commits `30fd41b4` + `59e7c1fe` + `cfbe2f0c`, work id `fix-docker-build-post-merge`, released `local-durable`)
   - Build blocker: `BotWebhookServiceTest` constructed `BotWebhookService` with 17 args; the

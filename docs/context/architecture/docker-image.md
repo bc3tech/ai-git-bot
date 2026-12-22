@@ -62,3 +62,27 @@ runs per target platform.
   ```
 
   Verified 2026-12-22 with this recipe: 5724 tests, 0 failures, 0 errors, 89 skipped.
+
+## Troubleshooting: Flyway checksum mismatch after a migration rename
+
+Flyway identifies applied migrations by **version**, and its checksum covers file
+**content only** (line-based CRC32, insensitive to line endings and trailing
+whitespace). Renaming an already-applied migration file therefore leaves the old
+history row pointing at a version that now resolves to a different file →
+`Migration checksum mismatch` and a failed boot. Real case 2026-12-22:
+`V58__review_grounding_state.sql` (applied to a deployed DB) was later renamed to
+`V2026_12_21_1100__review_grounding_state.sql`; version 58 then resolved to
+`V58__git_integration_token_length.sql` and startup died.
+
+- **Diagnose**: compare the history row's `checksum` against candidate files using
+  the app's own calculator — `org.flywaydb.core.internal.resolver.ChecksumCalculator`
+  (in `flyway-core`, inside the image). The file whose checksum matches reveals what
+  was actually applied.
+- **Repair**: relabel the stale row to the migration's current version/description/
+  script (`UPDATE flyway_schema_history SET ...`), guarded by the exact checksum and
+  by the presence of the objects the migration creates. Never overwrite a checksum
+  with a different file's value. Restart: Flyway re-applies versions genuinely missing
+  from the history.
+- **Prevent**: don't rename migrations that may have been applied anywhere; add a new
+  version instead.
+
