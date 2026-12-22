@@ -1,4 +1,6 @@
-package org.remus.giteabot.review.state;
+package org.remus.giteabot.review.state.entity;
+
+import org.remus.giteabot.review.state.ReviewFindingStatus;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;

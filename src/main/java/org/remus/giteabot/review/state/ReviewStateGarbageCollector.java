@@ -7,6 +7,7 @@ import org.remus.giteabot.admin.entity.Bot;
 import org.remus.giteabot.repository.RepositoryApiClient;
 import org.remus.giteabot.repository.model.PullRequestDetails;
 import org.remus.giteabot.repository.model.PullRequestState;
+import org.remus.giteabot.review.state.entity.ReviewRevisionRecord;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;

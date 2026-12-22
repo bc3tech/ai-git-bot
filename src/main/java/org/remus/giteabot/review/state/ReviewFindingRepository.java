@@ -1,5 +1,6 @@
 package org.remus.giteabot.review.state;
 
+import org.remus.giteabot.review.state.entity.ReviewFindingRecord;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;

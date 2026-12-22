@@ -1,6 +1,8 @@
 package org.remus.giteabot.review.state;
 
 import org.remus.giteabot.review.state.ReviewRunLeaseService.LeaseToken;
+import org.remus.giteabot.review.state.entity.ReviewFindingRecord;
+import org.remus.giteabot.review.state.entity.ReviewRevisionRecord;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 

@@ -1,5 +1,6 @@
 package org.remus.giteabot.review.state;
 
+import org.remus.giteabot.review.state.entity.ReviewRunLease;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
