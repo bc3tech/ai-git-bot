@@ -27,7 +27,10 @@ import org.remus.giteabot.repository.model.PullRequestHead;
 import org.remus.giteabot.repository.model.RepositoryTreeEntry;
 import org.remus.giteabot.repository.model.RepositoryUser;
 import org.remus.giteabot.repository.model.Review;
+import org.remus.giteabot.repository.model.ReviewAnchorComment;
 import org.remus.giteabot.repository.model.ReviewComment;
+import org.remus.giteabot.repository.model.ReviewPublicationResult;
+import org.remus.giteabot.repository.model.ReviewSnapshot;
 import org.remus.giteabot.repository.model.SshEndpoint;
 import org.remus.giteabot.repository.model.WorkflowDispatchRequest;
 import org.remus.giteabot.repository.model.WorkflowRunStatus;
@@ -294,6 +297,20 @@ public class GiteaApiClient implements RepositoryApiClient {
                     plain comment""", action, pullNumber, owner, repo, e.getMessage());
             postReviewComment(owner, repo, pullNumber, body);
         }
+    }
+
+    @Override
+    public ReviewSnapshot getReviewSnapshot(String owner, String repo, Long pullNumber) {
+        return new GiteaInlineReviewPublisher(giteaRestClient).snapshot(this, owner, repo, pullNumber);
+    }
+
+    @Override
+    public ReviewPublicationResult publishInlineReview(String owner, String repo, Long pullNumber,
+                                                       ReviewSnapshot snapshot, String body,
+                                                       List<ReviewAnchorComment> comments,
+                                                       PostReviewAction action) {
+        return new GiteaInlineReviewPublisher(giteaRestClient)
+                .publish(this, owner, repo, pullNumber, snapshot, body, comments, reviewEvent(action));
     }
 
     private static String reviewEvent(PostReviewAction action) {

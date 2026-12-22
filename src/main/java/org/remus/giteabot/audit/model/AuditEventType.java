@@ -16,5 +16,13 @@ public enum AuditEventType {
     REVIEW_FAILED,
 
     /** Finding posted as part of a review — implemented (v1: one event per posted review). */
-    FINDING_POSTED
+    FINDING_POSTED,
+
+    /** Grounding disposition for an individual finding — implemented. */
+    FINDING_DROPPED,
+    FINDING_HELD,
+    FINDING_WITHDRAWN,
+
+    /** Run-level warning that affected grounding behavior — implemented. */
+    GROUNDING_WARNING
 }

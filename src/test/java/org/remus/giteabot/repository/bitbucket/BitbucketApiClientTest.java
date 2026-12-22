@@ -41,6 +41,9 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import org.remus.giteabot.repository.model.PostReviewAction;
+import org.remus.giteabot.repository.model.ReviewPublicationResult;
+import org.remus.giteabot.repository.model.RepositoryCredentials;
 
 /**
  * Unit tests for {@link BitbucketApiClient} verifying that it correctly implements
@@ -424,4 +427,26 @@ class BitbucketApiClientTest {
 
         server.verify();
     }
+
+    // ==== ported during upstream rebase ====
+    @Test
+    void getReviewSnapshot_isSummaryOnlyAndInlinePublicationIsUnsupportedWithoutWrites() {
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://api.bitbucket.org/2.0");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        BitbucketApiClient client = new BitbucketApiClient(builder.build(), CLONE_URL);
+        server.expect(requestTo(
+                        "https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests/7/diff"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("diff --git a/a b/a\n", MediaType.TEXT_PLAIN));
+
+        var snapshot = client.getReviewSnapshot("workspace", "repo", 7L);
+        ReviewPublicationResult result = client.publishInlineReview("workspace", "repo", 7L,
+                snapshot, "Summary", List.of(), PostReviewAction.NONE);
+
+        server.verify();
+        assertEquals("diff --git a/a b/a\n", snapshot.diff());
+        assertFalse(snapshot.inlineSupported());
+        assertEquals(ReviewPublicationResult.Status.UNSUPPORTED, result.status());
+    }
+
 }
