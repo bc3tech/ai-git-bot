@@ -74,6 +74,7 @@ import org.remus.giteabot.repository.model.PullRequestCommentKind;
 import org.remus.giteabot.repository.model.PullRequestDetails;
 import org.remus.giteabot.repository.model.PullRequestState;
 import org.remus.giteabot.repository.model.RepositoryUser;
+import org.remus.giteabot.review.state.ReviewStateService;
 import org.remus.giteabot.reviewquality.PrOutcomeService;
 import org.remus.giteabot.session.SessionService;
 import org.remus.giteabot.systemsettings.BotToolSelectionService;
@@ -157,6 +158,7 @@ class BotWebhookServiceTest {
     @Mock private WorkflowRetryNotices retryNotices;
     @Mock private CommentAcknowledgement commentAcknowledgement;
     @Mock private PrOutcomeService prOutcomeService;
+    @Mock private ReviewStateService reviewStateService;
 
     private BotWebhookService botWebhookService;
     private WorkflowConfiguration codingIssueConfiguration;
@@ -195,7 +197,7 @@ class BotWebhookServiceTest {
                 agentReviewSlashCommandHandler, readmeSyncSlashCommandHandler,
                 i18nCoverageSlashCommandHandler, cveImpactSlashCommandHandler,
                 prMaintenanceSlashCommandHandler, feedbackCommandHandler, learningCommandHandler, workflowSelectionService,
-                issueWorkflowOrchestrator, prOutcomeService);
+                issueWorkflowOrchestrator, prOutcomeService, reviewStateService);
         codingIssueConfiguration = namedConfiguration(101L, "coding-issue-cfg");
         writerIssueConfiguration = namedConfiguration(102L, "writer-issue-cfg");
         emptyPrConfiguration = namedConfiguration(103L, "empty-pr-cfg");
